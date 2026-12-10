@@ -1047,7 +1047,7 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                         parseEpgCache(cacheFile).also { writeParsedEpgCache(parsedCache, it) }
                     }
-                    val cachedById = cachedProgrammes.groupBy { it.channelId.lowercase(Locale.ROOT) }
+                    val cachedById = cachedProgrammes.groupBy { normalizeEpgId(it.channelId) }
                     val cachedByName = cachedProgrammes.flatMap { p ->
                         p.channelNames.map { normalizeEpgName(it) to p }
                     }.groupBy({ it.first }, { it.second })
@@ -1143,7 +1143,7 @@ class MainActivity : AppCompatActivity() {
                     tempFile.copyTo(cacheFile, overwrite = true)
                     tempFile.delete()
                 }
-                val byId = programmes.groupBy { it.channelId.lowercase(Locale.ROOT) }
+                val byId = programmes.groupBy { normalizeEpgId(it.channelId) }
                 val byName = programmes.flatMap { p -> p.channelNames.map { normalizeEpgName(it) to p } }
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
@@ -1282,15 +1282,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun findCurrentAndNext(channel: TvChannel): Pair<EpgProgramme, EpgProgramme?>? {
         val now = System.currentTimeMillis()
-        val candidates = if (!channel.tvgId.isNullOrBlank()) {
-            epgById[channel.tvgId.lowercase(Locale.ROOT)].orEmpty()
-        } else {
-            epgByName[normalizeEpgName(channel.name)].orEmpty()
-        }
-        val current = candidates.firstOrNull { now >= it.startMillis && now < it.endMillis } ?: return null
-        val next = candidates.firstOrNull { it.startMillis >= current.endMillis }
+
+        // Сначала ищем по tvg-id. Если ID в M3U и XMLTV отличаются,
+        // не прекращаем поиск: пробуем сопоставить канал по display-name.
+        val idCandidates = channel.tvgId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { epgById[normalizeEpgId(it)].orEmpty() }
+            .orEmpty()
+        val nameCandidates = epgByName[normalizeEpgName(channel.name)].orEmpty()
+
+        val current = idCandidates.firstOrNull { now >= it.startMillis && now < it.endMillis }
+            ?: nameCandidates.firstOrNull { now >= it.startMillis && now < it.endMillis }
+            ?: return null
+        val next = (idCandidates + nameCandidates).distinctBy {
+            "${it.channelId}|${it.startMillis}|${it.endMillis}|${it.title}"
+        }.firstOrNull { it.startMillis >= current.endMillis }
         return current to next
     }
+
+    private fun normalizeEpgId(value: String): String = value.trim().lowercase(Locale.ROOT)
 
     private fun normalizeEpgName(value: String): String = value.lowercase(Locale.ROOT)
         .replace(Regex("[^\\p{L}\\p{N}]"), "")
