@@ -22,10 +22,23 @@ data class EpgProgramme(
 }
 
 object EpgParser {
-    fun parse(xml: InputStream): List<EpgProgramme> {
+    /**
+     * Разбирает XMLTV, сохраняя передачи только для каналов текущего плейлиста.
+     * XMLTV может содержать сотни тысяч передач для тысяч каналов; глобальный
+     * лимит без фильтрации обрезал файл до того, как парсер доходил до нужных ID.
+     */
+    fun parse(
+        xml: InputStream,
+        wantedChannelIds: Set<String>? = null,
+        wantedChannelNames: Set<String>? = null
+    ): List<EpgProgramme> {
         val parser = Xml.newPullParser()
         parser.setInput(xml, null)
         val names = mutableMapOf<String, MutableList<String>>()
+        val wantedIds = wantedChannelIds.orEmpty().map { normalizeId(it) }.filter { it.isNotBlank() }.toSet()
+        val wantedNames = wantedChannelNames.orEmpty().map { normalizeName(it) }.filter { it.isNotBlank() }.toSet()
+        val filterEnabled = wantedIds.isNotEmpty() || wantedNames.isNotEmpty()
+        val selectedChannelIds = wantedIds.toMutableSet()
         val result = mutableListOf<EpgProgramme>()
         var event = ""
         var channelId = ""
@@ -37,14 +50,13 @@ object EpgParser {
         var descriptionText = StringBuilder()
         var inDisplayName = false
         var inTitle = false
+        var includeCurrentProgramme = true
         var displayName = StringBuilder()
         var titleText = StringBuilder()
-        var depth = 0
-        // Ограничение защищает приставки от EPG с огромным числом передач.
+        // После фильтрации сохраняются только передачи каналов активного плейлиста.
         while (parser.eventType != XmlPullParser.END_DOCUMENT && result.size < 50000) {
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> {
-                    depth++
                     when (parser.name) {
                         "channel" -> {
                             event = "channel"
@@ -53,6 +65,7 @@ object EpgParser {
                         "programme" -> {
                             event = "programme"
                             channelId = parser.getAttributeValue(null, "channel") ?: ""
+                            includeCurrentProgramme = !filterEnabled || normalizeId(channelId) in selectedChannelIds
                             start = parseXmltvTime(parser.getAttributeValue(null, "start"))
                             stop = parseXmltvTime(parser.getAttributeValue(null, "stop"))
                             title = ""
@@ -80,7 +93,9 @@ object EpgParser {
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
                         "display-name" -> if (inDisplayName) {
-                            names.getOrPut(channelId) { mutableListOf() }.add(displayName.toString().trim())
+                            val name = displayName.toString().trim()
+                            names.getOrPut(channelId) { mutableListOf() }.add(name)
+                            if (normalizeName(name) in wantedNames) selectedChannelIds.add(normalizeId(channelId))
                             inDisplayName = false
                         }
                         "title" -> if (inTitle) {
@@ -93,19 +108,23 @@ object EpgParser {
                         }
                         "channel" -> event = ""
                         "programme" -> {
-                            if (channelId.isNotBlank() && title.isNotBlank() && start > 0L && stop > start) {
+                            if (includeCurrentProgramme && channelId.isNotBlank() && title.isNotBlank() && start > 0L && stop > start) {
                                 result += EpgProgramme(channelId, names[channelId]?.toList().orEmpty(), title, description, start, stop)
                             }
                             event = ""
                         }
                     }
-                    depth--
                 }
             }
             parser.next()
         }
         return result
     }
+
+    private fun normalizeId(value: String): String = value.trim().lowercase(Locale.ROOT)
+
+    private fun normalizeName(value: String): String = value.lowercase(Locale.ROOT)
+        .replace(Regex("[^\\p{L}\\p{N}]"), "")
 
     private fun parseXmltvTime(value: String?): Long {
         if (value.isNullOrBlank()) return 0L

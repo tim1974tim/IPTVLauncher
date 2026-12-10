@@ -1018,6 +1018,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (epgRequestInProgress) return
+        // Фильтруем большой XMLTV по каналам активного плейлиста. Это не даёт
+        // общему лимиту EPG обрезать данные до того, как встретятся нужные tvg-id.
+        val playlistEpgIds = channels.mapNotNull { it.tvgId?.trim()?.takeIf { id -> id.isNotEmpty() } }.toSet()
+        val playlistEpgNames = channels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
+        val parsedCacheSignature = (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" })
+            .sorted().joinToString("|").hashCode().let { Integer.toHexString(it) }
         epgRequestInProgress = true
         epgLoading = true
         epgProgress = 0
@@ -1041,11 +1047,13 @@ class MainActivity : AppCompatActivity() {
                 try {
                     // Быстрый индекс уже разобранного EPG. XML разбирается только при
                     // первом запуске после обновления или если бинарный кэш повреждён.
-                    val parsedCache = java.io.File(filesDir, "epg_cache.parsed")
+                    // Отдельный быстрый кэш на набор каналов: при переключении плейлиста
+                    // данные другого списка не будут ошибочно считаться полными.
+                    val parsedCache = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.parsed")
                     val cachedProgrammes = try {
                         readParsedEpgCache(parsedCache)
                     } catch (_: Exception) {
-                        parseEpgCache(cacheFile).also { writeParsedEpgCache(parsedCache, it) }
+                        parseEpgCache(cacheFile, playlistEpgIds, playlistEpgNames).also { writeParsedEpgCache(parsedCache, it) }
                     }
                     val cachedById = cachedProgrammes.groupBy { normalizeEpgId(it.channelId) }
                     val cachedByName = cachedProgrammes.flatMap { p ->
@@ -1134,7 +1142,7 @@ class MainActivity : AppCompatActivity() {
                         refreshProgrammeDetails()
                     }
                 }
-                val programmes = parseEpgCache(tempFile)
+                val programmes = parseEpgCache(tempFile, playlistEpgIds, playlistEpgNames)
                 if (programmes.isEmpty()) throw java.io.IOException("В EPG не найдены передачи")
                 // Сохраняем разобранные передачи отдельно: повторный запуск не требует
                 // повторного разбора большого XMLTV-файла.
@@ -1245,7 +1253,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** XMLTV сохраняется в исходном виде; gzip распаковывается потоково при чтении кэша. */
-    private fun parseEpgCache(file: java.io.File): List<EpgProgramme> {
+    private fun parseEpgCache(
+        file: java.io.File,
+        wantedChannelIds: Set<String>,
+        wantedChannelNames: Set<String>
+    ): List<EpgProgramme> {
         java.io.BufferedInputStream(file.inputStream()).use { source ->
             source.mark(2)
             val first = source.read()
@@ -1254,7 +1266,9 @@ class MainActivity : AppCompatActivity() {
             val stream: java.io.InputStream = if (first == 0x1f && second == 0x8b) {
                 java.util.zip.GZIPInputStream(LimitedInputStream(source, 64L * 1024L * 1024L))
             } else source
-            return LimitedInputStream(stream, 256L * 1024L * 1024L).use { EpgParser.parse(it) }
+            return LimitedInputStream(stream, 256L * 1024L * 1024L).use {
+                EpgParser.parse(it, wantedChannelIds, wantedChannelNames)
+            }
         }
     }
 
