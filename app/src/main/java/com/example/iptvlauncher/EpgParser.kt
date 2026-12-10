@@ -54,7 +54,7 @@ object EpgParser {
         var displayName = StringBuilder()
         var titleText = StringBuilder()
         // После фильтрации сохраняются только передачи каналов активного плейлиста.
-        while (parser.eventType != XmlPullParser.END_DOCUMENT && result.size < 50000) {
+        while (parser.eventType != XmlPullParser.END_DOCUMENT && result.size < 250000) {
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> {
                     when (parser.name) {

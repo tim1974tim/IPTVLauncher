@@ -1022,7 +1022,9 @@ class MainActivity : AppCompatActivity() {
         // общему лимиту EPG обрезать данные до того, как встретятся нужные tvg-id.
         val playlistEpgIds = channels.mapNotNull { it.tvgId?.trim()?.takeIf { id -> id.isNotEmpty() } }.toSet()
         val playlistEpgNames = channels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
-        val parsedCacheSignature = (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" })
+        // Версия парсера входит в ключ: после исправлений старый бинарный кэш
+        // не должен повторно загружаться как будто он содержит полную телепрограмму.
+        val parsedCacheSignature = (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:2")
             .sorted().joinToString("|").hashCode().let { Integer.toHexString(it) }
         epgRequestInProgress = true
         epgLoading = true
@@ -1039,7 +1041,10 @@ class MainActivity : AppCompatActivity() {
             val intervalHours = epgIntervalHours(activePlaylistSlot)
             val lastUpdate = prefs.getLong("epg_updated_at", 0L)
             val intervalMs = intervalHours * 60L * 60L * 1000L
-            val isFresh = cacheExists && lastUpdate > 0L &&
+            // После смены формата/логики EPG один раз принудительно обновляем
+            // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
+            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 2
+            val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
                 System.currentTimeMillis() - lastUpdate < intervalMs
 
             // Сначала читаем локальную копию: телепрограмма доступна даже без интернета.
@@ -1146,7 +1151,11 @@ class MainActivity : AppCompatActivity() {
                 if (programmes.isEmpty()) throw java.io.IOException("В EPG не найдены передачи")
                 // Сохраняем разобранные передачи отдельно: повторный запуск не требует
                 // повторного разбора большого XMLTV-файла.
-                writeParsedEpgCache(java.io.File(filesDir, "epg_cache.parsed"), programmes)
+                // Сохраняем кэш именно под ключом текущего плейлиста и версии парсера.
+                // Раньше здесь записывался общий файл, который не совпадал с именем,
+                // используемым при чтении, из-за чего кэш мог повторно строиться.
+                val parsedCache = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.parsed")
+                writeParsedEpgCache(parsedCache, programmes)
                 if (!tempFile.renameTo(cacheFile)) {
                     tempFile.copyTo(cacheFile, overwrite = true)
                     tempFile.delete()
@@ -1155,7 +1164,8 @@ class MainActivity : AppCompatActivity() {
                 val byName = programmes.flatMap { p -> p.channelNames.map { normalizeEpgName(it) to p } }
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
-                    .putLong("epg_updated_at", System.currentTimeMillis()).apply()
+                    .putLong("epg_updated_at", System.currentTimeMillis())
+                    .putInt("epg_parser_revision", 2).apply()
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     epgProgrammes = programmes
@@ -1187,11 +1197,11 @@ class MainActivity : AppCompatActivity() {
     private fun readParsedEpgCache(file: java.io.File): List<EpgProgramme> {
         if (!file.exists() || file.length() < 12L) throw java.io.IOException("Нет быстрого кэша EPG")
         java.io.DataInputStream(java.io.BufferedInputStream(file.inputStream())).use { input ->
-            if (input.readInt() != 0x45504743 || input.readInt() != 1) {
+            if (input.readInt() != 0x45504743 || input.readInt() != 2) {
                 throw java.io.IOException("Неизвестный формат кэша EPG")
             }
             val count = input.readInt()
-            if (count !in 1..50000) throw java.io.IOException("Некорректный кэш EPG")
+            if (count !in 1..250000) throw java.io.IOException("Некорректный кэш EPG")
             val result = ArrayList<EpgProgramme>(count)
             repeat(count) {
                 val channelId = readCacheString(input)
@@ -1217,9 +1227,9 @@ class MainActivity : AppCompatActivity() {
         val temp = java.io.File(file.parentFile, file.name + ".tmp")
         java.io.DataOutputStream(java.io.BufferedOutputStream(temp.outputStream())).use { output ->
             output.writeInt(0x45504743) // EPGC
-            output.writeInt(1)
-            output.writeInt(programmes.size.coerceAtMost(50000))
-            programmes.take(50000).forEach { item ->
+            output.writeInt(2)
+            output.writeInt(programmes.size.coerceAtMost(250000))
+            programmes.take(250000).forEach { item ->
                 writeCacheString(output, item.channelId)
                 writeCacheString(output, item.title)
                 writeCacheString(output, item.description)
