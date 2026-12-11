@@ -1033,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
         val parsedCacheSignature = sha256Hex(
-            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:4")
+            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:5")
                 .sorted().joinToString("|")
         )
         epgRequestInProgress = true
@@ -1053,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 4
+            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 5
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
                 System.currentTimeMillis() - lastUpdate < intervalMs
 
@@ -1137,7 +1137,7 @@ class MainActivity : AppCompatActivity() {
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
                         notModified = true
-                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 4).apply()
+                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 5).apply()
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 epgLoading = false
@@ -1191,6 +1191,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 val programmes = parseEpgCache(tempFile, playlistEpgIds, playlistEpgNames)
                 if (programmes.isEmpty()) throw java.io.IOException("В EPG не найдены передачи")
+                val parsedIds = programmes.map { normalizeEpgId(it.channelId) }.toSet()
+                val missingIds = playlistEpgIds.filter { normalizeEpgId(it) !in parsedIds }
+                logEvent("EPG разобран: передач=${programmes.size}; каналов с данными=${parsedIds.size}; ID плейлиста без передач=${missingIds.size}" +
+                    if (missingIds.isEmpty()) "" else "; отсутствуют: ${missingIds.take(20).joinToString(", ")}")
                 // Сохраняем разобранные передачи отдельно: повторный запуск не требует
                 // повторного разбора большого XMLTV-файла.
                 // Сохраняем кэш именно под ключом текущего плейлиста и версии парсера.
@@ -1207,7 +1211,7 @@ class MainActivity : AppCompatActivity() {
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
-                    .putInt("epg_parser_revision", 4)
+                    .putInt("epg_parser_revision", 5)
                     .also { editor ->
                         // Удаляем старые валидаторы, если сервер больше не присылает их.
                         editor.remove(etagKey).remove(modifiedKey)
@@ -1870,6 +1874,64 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    /** Показывает фактическое состояние сопоставления M3U -> XMLTV для выбранного канала. */
+    private fun showEpgDiagnostics() {
+        if (channels.isEmpty()) {
+            toast("Сначала загрузите плейлист")
+            return
+        }
+        val rows = channels.map { channel ->
+            val effectiveId = customEpgId(channel).takeIf { it.isNotBlank() } ?: channel.tvgId.orEmpty()
+            val byId = epgById[normalizeEpgId(effectiveId)].orEmpty()
+            val byName = epgByName[normalizeEpgName(channel.name)].orEmpty()
+            val count = (byId + byName).distinctBy { "${it.channelId}|${it.startMillis}|${it.endMillis}|${it.title}" }.size
+            "${channel.name}  ·  ID ${effectiveId.ifBlank { "—" }}  ·  $count"
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Диагностика EPG · выберите канал")
+            .setItems(rows.toTypedArray()) { _, index ->
+                val channel = channels.getOrNull(index) ?: return@setItems
+                val playlistId = channel.tvgId?.trim().orEmpty()
+                val customId = customEpgId(channel)
+                val effectiveId = customId.takeIf { it.isNotBlank() } ?: playlistId
+                val byId = epgById[normalizeEpgId(effectiveId)].orEmpty().sortedBy { it.startMillis }
+                val byName = epgByName[normalizeEpgName(channel.name)].orEmpty()
+                val combined = (byId + byName).distinctBy { "${it.channelId}|${it.startMillis}|${it.endMillis}|${it.title}" }.sortedBy { it.startMillis }
+                val current = findCurrentAndNext(channel)
+                val channelNames = combined.flatMap { it.channelNames }.distinct().take(8)
+                val formatter = java.text.SimpleDateFormat("dd.MM HH:mm", Locale.getDefault())
+                val timeRange = if (combined.isEmpty()) "нет диапазона" else
+                    "${formatter.format(java.util.Date(combined.first().startMillis))} — ${formatter.format(java.util.Date(combined.last().endMillis))}"
+                val currentText = current?.let { "Сейчас: ${it.first.timeRange()} · ${it.first.title}\nДалее: ${it.second?.let { n -> "${n.timeRange()} · ${n.title}" } ?: "нет данных"}" }
+                    ?: "Сейчас: текущая передача не найдена"
+                val message = buildString {
+                    append("Канал плейлиста: ${channel.name}\n")
+                    append("tvg-id в M3U: ${playlistId.ifBlank { "не задан" }}\n")
+                    append("Ручной XMLTV ID: ${customId.ifBlank { "не задан" }}\n")
+                    append("Используемый ID: ${effectiveId.ifBlank { "не задан" }}\n\n")
+                    append("Передач по ID: ${byId.size}\n")
+                    append("Передач по названию: ${byName.size}\n")
+                    append("Всего уникальных передач: ${combined.size}\n")
+                    append("Диапазон расписания: $timeRange\n")
+                    if (channelNames.isNotEmpty()) append("Названия в XMLTV: ${channelNames.joinToString("; ")}\n")
+                    append("\n$currentText\n\n")
+                    append("Всего загружено передач в индекс: ${epgProgrammes.size}\n")
+                    append("Состояние: ${if (epgLoading) epgProgressText.ifBlank { "идёт загрузка" } else "загрузка не выполняется"}")
+                }
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("EPG: ${channel.name}")
+                    .setMessage(message)
+                    .setPositiveButton("Обновить EPG") { _, _ ->
+                        loadEpgIfConfigured(force = true)
+                        toast("Запущено обновление EPG")
+                    }
+                    .setNeutralButton("Закрыть", null)
+                    .show()
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
     private fun showChannelEpgBindingSettings() {
         if (channels.isEmpty()) {
             toast("Сначала загрузите плейлист")
@@ -2389,6 +2451,9 @@ class MainActivity : AppCompatActivity() {
         settingButton("Обновить EPG вручную") {
             loadEpgIfConfigured(force = true)
             toast("Запущено ручное обновление EPG")
+        }
+        settingButton("Диагностика телепрограммы по каналам") {
+            showEpgDiagnostics()
         }
         settingButton("Выбор категорий плейлиста") {
             val source = allPlaylistChannels.ifEmpty { channels.toList() }
