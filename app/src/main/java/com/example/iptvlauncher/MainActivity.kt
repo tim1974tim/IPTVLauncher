@@ -1033,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
         val parsedCacheSignature = sha256Hex(
-            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:5")
+            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:6")
                 .sorted().joinToString("|")
         )
         epgRequestInProgress = true
@@ -1053,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 5
+            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 6
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
                 System.currentTimeMillis() - lastUpdate < intervalMs
 
@@ -1066,7 +1066,17 @@ class MainActivity : AppCompatActivity() {
                     // данные другого списка не будут ошибочно считаться полными.
                     val parsedCache = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.parsed")
                     val cachedProgrammes = try {
-                        readParsedEpgCache(parsedCache)
+                        val cached = readParsedEpgCache(parsedCache)
+                        val cachedIds = cached.map { normalizeEpgId(it.channelId) }.toSet()
+                        val cachedNames = cached.flatMap { it.channelNames }.map { normalizeEpgName(it) }.toSet()
+                        val expectedIds = playlistEpgIds.map { normalizeEpgId(it) }.toSet()
+                        val expectedNames = playlistEpgNames.map { normalizeEpgName(it) }.toSet()
+                        // Не доверяем формально исправному, но неполному старому индексу.
+                        // Если в нём нет ни одного канала текущего плейлиста, пересобираем его из XMLTV.
+                        if (cachedIds.intersect(expectedIds).isEmpty() && cachedNames.intersect(expectedNames).isEmpty()) {
+                            logEvent("EPG: быстрый кэш не содержит каналов текущего плейлиста; повторный разбор XMLTV")
+                            parseEpgCache(cacheFile, playlistEpgIds, playlistEpgNames).also { writeParsedEpgCache(parsedCache, it) }
+                        } else cached
                     } catch (_: Exception) {
                         parseEpgCache(cacheFile, playlistEpgIds, playlistEpgNames).also { writeParsedEpgCache(parsedCache, it) }
                     }
@@ -1137,7 +1147,7 @@ class MainActivity : AppCompatActivity() {
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
                         notModified = true
-                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 5).apply()
+                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 6).apply()
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 epgLoading = false
@@ -1211,7 +1221,7 @@ class MainActivity : AppCompatActivity() {
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
-                    .putInt("epg_parser_revision", 5)
+                    .putInt("epg_parser_revision", 6)
                     .also { editor ->
                         // Удаляем старые валидаторы, если сервер больше не присылает их.
                         editor.remove(etagKey).remove(modifiedKey)
@@ -1335,9 +1345,33 @@ class MainActivity : AppCompatActivity() {
             val stream: java.io.InputStream = if (first == 0x1f && second == 0x8b) {
                 java.util.zip.GZIPInputStream(LimitedInputStream(source, 64L * 1024L * 1024L))
             } else source
-            return LimitedInputStream(stream, 256L * 1024L * 1024L).use {
+            val programmes = LimitedInputStream(stream, 256L * 1024L * 1024L).use {
                 EpgParser.parse(it, wantedChannelIds, wantedChannelNames)
             }
+            if (programmes.isNotEmpty()) {
+                logEvent("EPG XMLTV: фильтрованный разбор — передач=${programmes.size}, каналов=${programmes.map { normalizeEpgId(it.channelId) }.distinct().size}")
+                return programmes
+            }
+        }
+        // Резервный проход без фильтра нужен для диагностики и восстановления,
+        // если XMLTV содержит нестандартные символы/формат ID, не совпавшие с M3U.
+        java.io.BufferedInputStream(file.inputStream()).use { source ->
+            source.mark(2)
+            val first = source.read()
+            val second = source.read()
+            source.reset()
+            val stream: java.io.InputStream = if (first == 0x1f && second == 0x8b) {
+                java.util.zip.GZIPInputStream(LimitedInputStream(source, 64L * 1024L * 1024L))
+            } else source
+            val all = LimitedInputStream(stream, 256L * 1024L * 1024L).use { EpgParser.parse(it) }
+            val wantedIds = wantedChannelIds.map { normalizeEpgId(it) }.toSet()
+            val wantedNames = wantedChannelNames.map { normalizeEpgName(it) }.toSet()
+            val recovered = all.filter { item ->
+                normalizeEpgId(item.channelId) in wantedIds ||
+                    item.channelNames.any { normalizeEpgName(it) in wantedNames }
+            }
+            logEvent("EPG XMLTV: резервный разбор — всего передач=${all.size}, каналов=${all.map { normalizeEpgId(it.channelId) }.distinct().size}, совпадений с плейлистом=${recovered.size}")
+            return recovered
         }
     }
 

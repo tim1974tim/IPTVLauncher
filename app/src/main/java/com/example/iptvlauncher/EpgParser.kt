@@ -54,7 +54,7 @@ object EpgParser {
         var displayName = StringBuilder()
         var titleText = StringBuilder()
         // После фильтрации сохраняются только передачи каналов активного плейлиста.
-        while (parser.eventType != XmlPullParser.END_DOCUMENT && result.size < 250000) {
+        while (parser.eventType != XmlPullParser.END_DOCUMENT && result.size < 750000) {
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> {
                     when (parser.name) {
@@ -122,7 +122,10 @@ object EpgParser {
         return result
     }
 
-    private fun normalizeId(value: String): String = value.trim().lowercase(Locale.ROOT)
+    private fun normalizeId(value: String): String = value
+        .replace("\uFEFF", "")
+        .replace(Regex("[\u200B-\u200D\u2060\u00A0\\s]"), "")
+        .trim().lowercase(Locale.ROOT)
 
     private fun normalizeName(value: String): String = value.lowercase(Locale.ROOT)
         .replace(Regex("[^\\p{L}\\p{N}]"), "")
