@@ -44,10 +44,12 @@ object EpgParser {
     fun parse(
         xml: InputStream,
         wantedChannelIds: Set<String>? = null,
-        wantedChannelNames: Set<String>? = null
+        wantedChannelNames: Set<String>? = null,
+        onProgress: ((Long) -> Unit)? = null
     ): List<EpgProgramme> {
+        val progressInput = if (onProgress != null) CountingInputStream(xml, onProgress) else xml
         val parser = Xml.newPullParser()
-        parser.setInput(xml, null)
+        parser.setInput(progressInput, null)
         val names = mutableMapOf<String, MutableList<String>>()
         val wantedIds = wantedChannelIds.orEmpty().map { normalizeId(it) }.filter { it.isNotBlank() }.toSet()
         val wantedNames = wantedChannelNames.orEmpty().map { normalizeName(it) }.filter { it.isNotBlank() }.toSet()
@@ -141,6 +143,35 @@ object EpgParser {
             parser.next()
         }
         return result
+    }
+
+    /** Counts decompressed XML bytes consumed by XmlPullParser and reports in 1 MiB steps. */
+    private class CountingInputStream(
+        input: InputStream,
+        private val onProgress: (Long) -> Unit
+    ) : java.io.FilterInputStream(input) {
+        private var total = 0L
+        private var lastReported = 0L
+
+        override fun read(): Int {
+            val value = super.read()
+            if (value >= 0) report(1)
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val count = super.read(buffer, offset, length)
+            if (count > 0) report(count.toLong())
+            return count
+        }
+
+        private fun report(count: Long) {
+            total += count
+            if (total - lastReported >= 1024L * 1024L) {
+                lastReported = total
+                onProgress(total)
+            }
+        }
     }
 
     private fun normalizeId(value: String): String = buildString(value.length) {

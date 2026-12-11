@@ -1033,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
         val parsedCacheSignature = sha256Hex(
-            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:7")
+            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:8")
                 .sorted().joinToString("|")
         )
         epgRequestInProgress = true
@@ -1053,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 7
+            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 8
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
                 System.currentTimeMillis() - lastUpdate < intervalMs
 
@@ -1147,7 +1147,7 @@ class MainActivity : AppCompatActivity() {
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
                         notModified = true
-                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 7).apply()
+                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 8).apply()
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 epgLoading = false
@@ -1221,7 +1221,7 @@ class MainActivity : AppCompatActivity() {
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
-                    .putInt("epg_parser_revision", 7)
+                    .putInt("epg_parser_revision", 8)
                     .also { editor ->
                         // Удаляем старые валидаторы, если сервер больше не присылает их.
                         editor.remove(etagKey).remove(modifiedKey)
@@ -1331,12 +1331,61 @@ class MainActivity : AppCompatActivity() {
         return String(bytes, Charsets.UTF_8)
     }
 
+    /** Returns the uncompressed XML size. For gzip, ISIZE is stored in the final 4 bytes. */
+    private fun xmltvUncompressedSize(file: java.io.File): Long {
+        return try {
+            java.io.RandomAccessFile(file, "r").use { input ->
+                if (input.length() < 4L) return@use file.length()
+                input.seek(0L)
+                val first = input.read()
+                val second = input.read()
+                if (first != 0x1f || second != 0x8b) return@use file.length()
+                input.seek(input.length() - 4L)
+                val b0 = input.read().toLong() and 0xffL
+                val b1 = input.read().toLong() and 0xffL
+                val b2 = input.read().toLong() and 0xffL
+                val b3 = input.read().toLong() and 0xffL
+                val size = b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+                if (size > 0L) size else 0L
+            }
+        } catch (_: Exception) { 0L }
+    }
+
     /** XMLTV сохраняется в исходном виде; gzip распаковывается потоково при чтении кэша. */
     private fun parseEpgCache(
         file: java.io.File,
         wantedChannelIds: Set<String>,
-        wantedChannelNames: Set<String>
+        wantedChannelNames: Set<String>,
+        reportProgress: Boolean = true
     ): List<EpgProgramme> {
+        val expectedBytes = xmltvUncompressedSize(file)
+        var lastPercent = -1
+        val progressCallback: ((Long) -> Unit)? = if (reportProgress) ({ bytes ->
+            if (expectedBytes > 0L) {
+                val percent = ((bytes * 100L) / expectedBytes).toInt().coerceIn(0, 99)
+                if (percent != lastPercent) {
+                    lastPercent = percent
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && epgLoading) {
+                            epgProgress = percent
+                            epgProgressText = "Разбор телепрограммы: $percent%"
+                            updatePlaybackBar()
+                            refreshProgrammeDetails()
+                        }
+                    }
+                }
+            } else {
+                val megabytes = bytes / (1024L * 1024L)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && epgLoading) {
+                        epgProgress = 0
+                        epgProgressText = "Разбор телепрограммы: обработано $megabytes МБ"
+                        updatePlaybackBar()
+                        refreshProgrammeDetails()
+                    }
+                }
+            }
+        }) else null
         java.io.BufferedInputStream(file.inputStream()).use { source ->
             source.mark(2)
             val first = source.read()
@@ -1347,7 +1396,7 @@ class MainActivity : AppCompatActivity() {
             } else source
             val parseStartedAt = System.currentTimeMillis()
             val programmes = LimitedInputStream(stream, 256L * 1024L * 1024L).use {
-                EpgParser.parse(it, wantedChannelIds, wantedChannelNames)
+                EpgParser.parse(it, wantedChannelIds, wantedChannelNames, progressCallback)
             }
             if (programmes.isNotEmpty()) {
                 logEvent("EPG XMLTV: фильтрованный разбор — передач=${programmes.size}, каналов=${programmes.map { normalizeEpgId(it.channelId) }.distinct().size}, время=${System.currentTimeMillis() - parseStartedAt} мс")
@@ -1365,7 +1414,7 @@ class MainActivity : AppCompatActivity() {
                 java.util.zip.GZIPInputStream(LimitedInputStream(source, 64L * 1024L * 1024L))
             } else source
             val parseStartedAt = System.currentTimeMillis()
-            val all = LimitedInputStream(stream, 256L * 1024L * 1024L).use { EpgParser.parse(it) }
+            val all = LimitedInputStream(stream, 256L * 1024L * 1024L).use { EpgParser.parse(it, onProgress = progressCallback) }
             val wantedIds = wantedChannelIds.map { normalizeEpgId(it) }.toSet()
             val wantedNames = wantedChannelNames.map { normalizeEpgName(it) }.toSet()
             val recovered = all.filter { item ->
@@ -2301,7 +2350,7 @@ class MainActivity : AppCompatActivity() {
             refreshDurationSelection(5)
             toast("Время показа статус-бара: 5 сек.")
         }
-        duration7Button = settingButton("7 секунд", currentStatusDuration == 7) {
+        duration7Button = settingButton("7 секунд", currentStatusDuration == 8) {
             prefs.edit().putInt("status_bar_duration", 7).apply()
             refreshDurationSelection(7)
             toast("Время показа статус-бара: 7 сек.")
