@@ -8,11 +8,12 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Verify launcher icon sources
+      - name: Verify launcher icon sources and version
         run: |
           set -euxo pipefail
           test -s app/src/main/res/mipmap-mdpi/ic_launcher.png
@@ -21,7 +22,7 @@ jobs:
           test -s app/src/main/res/mipmap-xxhdpi/ic_launcher.png
           test -s app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           sha256sum app/src/main/res/mipmap-*/ic_launcher.png
-          grep -q 'versionCode = 27' app/build.gradle.kts
+          grep -q 'versionCode = 37' app/build.gradle.kts
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -32,17 +33,27 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.11.1'
+          cache-disabled: true
+
+      - name: Verify Gradle version
+        run: |
+          gradle --version
+          gradle --version | grep -q 'Gradle 8.11.1'
 
       - name: Build debug APK
         run: gradle --no-daemon clean :app:assembleDebug
 
       - name: Name APK with version
-        run: cp app/build/outputs/apk/debug/app-debug.apk IPTVLauncher-v0.4.18.apk
+        run: |
+          VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
+          test -n "$VERSION"
+          cp app/build/outputs/apk/debug/app-debug.apk "IPTVLauncher-v${VERSION}.apk"
+          echo "APK_NAME=IPTVLauncher-v${VERSION}.apk" >> "$GITHUB_ENV"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IPTVLauncher-v0.4.17
-          path: IPTVLauncher-v0.4.18.apk
+          name: IPTVLauncher-${{ env.APK_NAME }}
+          path: ${{ env.APK_NAME }}
           if-no-files-found: error
