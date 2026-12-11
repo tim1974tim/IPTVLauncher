@@ -80,8 +80,15 @@ object EpgParser {
                             event = "programme"
                             channelId = parser.getAttributeValue(null, "channel") ?: ""
                             includeCurrentProgramme = !filterEnabled || normalizeId(channelId) in selectedChannelIds
-                            start = parseXmltvTime(parser.getAttributeValue(null, "start"))
-                            stop = parseXmltvTime(parser.getAttributeValue(null, "stop"))
+                            // Не разбираем даты у передач каналов, которых нет в плейлисте.
+                            // На больших XMLTV это экономит сотни тысяч операций форматирования.
+                            if (includeCurrentProgramme) {
+                                start = parseXmltvTime(parser.getAttributeValue(null, "start"))
+                                stop = parseXmltvTime(parser.getAttributeValue(null, "stop"))
+                            } else {
+                                start = 0L
+                                stop = 0L
+                            }
                             title = ""
                             description = ""
                         }
@@ -89,11 +96,11 @@ object EpgParser {
                             inDisplayName = true
                             displayName = StringBuilder()
                         }
-                        "title" -> if (event == "programme") {
+                        "title" -> if (event == "programme" && includeCurrentProgramme) {
                             inTitle = true
                             titleText = StringBuilder()
                         }
-                        "desc" -> if (event == "programme") {
+                        "desc" -> if (event == "programme" && includeCurrentProgramme) {
                             inDescription = true
                             descriptionText = StringBuilder()
                         }

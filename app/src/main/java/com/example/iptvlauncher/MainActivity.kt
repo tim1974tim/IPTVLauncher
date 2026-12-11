@@ -1033,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
         val parsedCacheSignature = sha256Hex(
-            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:6")
+            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:7")
                 .sorted().joinToString("|")
         )
         epgRequestInProgress = true
@@ -1053,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 6
+            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 7
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
                 System.currentTimeMillis() - lastUpdate < intervalMs
 
@@ -1147,7 +1147,7 @@ class MainActivity : AppCompatActivity() {
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
                         notModified = true
-                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 6).apply()
+                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 7).apply()
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 epgLoading = false
@@ -1221,7 +1221,7 @@ class MainActivity : AppCompatActivity() {
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
-                    .putInt("epg_parser_revision", 6)
+                    .putInt("epg_parser_revision", 7)
                     .also { editor ->
                         // Удаляем старые валидаторы, если сервер больше не присылает их.
                         editor.remove(etagKey).remove(modifiedKey)
@@ -1345,11 +1345,12 @@ class MainActivity : AppCompatActivity() {
             val stream: java.io.InputStream = if (first == 0x1f && second == 0x8b) {
                 java.util.zip.GZIPInputStream(LimitedInputStream(source, 64L * 1024L * 1024L))
             } else source
+            val parseStartedAt = System.currentTimeMillis()
             val programmes = LimitedInputStream(stream, 256L * 1024L * 1024L).use {
                 EpgParser.parse(it, wantedChannelIds, wantedChannelNames)
             }
             if (programmes.isNotEmpty()) {
-                logEvent("EPG XMLTV: фильтрованный разбор — передач=${programmes.size}, каналов=${programmes.map { normalizeEpgId(it.channelId) }.distinct().size}")
+                logEvent("EPG XMLTV: фильтрованный разбор — передач=${programmes.size}, каналов=${programmes.map { normalizeEpgId(it.channelId) }.distinct().size}, время=${System.currentTimeMillis() - parseStartedAt} мс")
                 return programmes
             }
         }
@@ -1363,6 +1364,7 @@ class MainActivity : AppCompatActivity() {
             val stream: java.io.InputStream = if (first == 0x1f && second == 0x8b) {
                 java.util.zip.GZIPInputStream(LimitedInputStream(source, 64L * 1024L * 1024L))
             } else source
+            val parseStartedAt = System.currentTimeMillis()
             val all = LimitedInputStream(stream, 256L * 1024L * 1024L).use { EpgParser.parse(it) }
             val wantedIds = wantedChannelIds.map { normalizeEpgId(it) }.toSet()
             val wantedNames = wantedChannelNames.map { normalizeEpgName(it) }.toSet()
@@ -1370,7 +1372,7 @@ class MainActivity : AppCompatActivity() {
                 normalizeEpgId(item.channelId) in wantedIds ||
                     item.channelNames.any { normalizeEpgName(it) in wantedNames }
             }
-            logEvent("EPG XMLTV: резервный разбор — всего передач=${all.size}, каналов=${all.map { normalizeEpgId(it.channelId) }.distinct().size}, совпадений с плейлистом=${recovered.size}")
+            logEvent("EPG XMLTV: резервный разбор — всего передач=${all.size}, каналов=${all.map { normalizeEpgId(it.channelId) }.distinct().size}, совпадений с плейлистом=${recovered.size}, время=${System.currentTimeMillis() - parseStartedAt} мс")
             return recovered
         }
     }
