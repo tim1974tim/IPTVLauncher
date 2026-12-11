@@ -22,6 +22,20 @@ data class EpgProgramme(
 }
 
 object EpgParser {
+    // XMLTV files can contain hundreds of thousands of programme timestamps.
+    // Reusing formatters avoids creating several SimpleDateFormat instances and
+    // regex objects for every start/stop value on low-powered TV boxes.
+    private val timestampFormatters = ThreadLocal.withInitial {
+        arrayOf(
+            SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US),
+            SimpleDateFormat("yyyyMMddHHmm Z", Locale.US),
+            SimpleDateFormat("yyyyMMddHHmmss", Locale.US),
+            SimpleDateFormat("yyyyMMddHHmm", Locale.US),
+            SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") },
+            SimpleDateFormat("yyyyMMddHHmm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        ).onEach { it.isLenient = false }
+    }
+
     /**
      * Разбирает XMLTV, сохраняя передачи только для каналов текущего плейлиста.
      * XMLTV может содержать сотни тысяч передач для тысяч каналов; глобальный
@@ -122,40 +136,41 @@ object EpgParser {
         return result
     }
 
-    private fun normalizeId(value: String): String = value
-        .replace("\uFEFF", "")
-        .replace(Regex("[\u200B-\u200D\u2060\u00A0\\s]"), "")
-        .trim().lowercase(Locale.ROOT)
+    private fun normalizeId(value: String): String = buildString(value.length) {
+        for (char in value) {
+            if (char != '\uFEFF' && char != '\u200B' && char != '\u200C' &&
+                char != '\u200D' && char != '\u2060' && char != '\u00A0' && !char.isWhitespace()) {
+                append(char.lowercaseChar())
+            }
+        }
+    }
 
-    private fun normalizeName(value: String): String = value.lowercase(Locale.ROOT)
-        .replace(Regex("[^\\p{L}\\p{N}]"), "")
+    private fun normalizeName(value: String): String = buildString(value.length) {
+        for (char in value.lowercase(Locale.ROOT)) {
+            if (char.isLetterOrDigit()) append(char)
+        }
+    }
 
     private fun parseXmltvTime(value: String?): Long {
         if (value.isNullOrBlank()) return 0L
-        // XMLTV встречается как с классическим смещением +0300, так и с ISO-формой +03:00.
-        // SimpleDateFormat ожидает для Z формат +0300, поэтому двоеточие удаляется.
-        val text = value.trim().replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
-        if (text.endsWith("Z", ignoreCase = true)) {
-            val utcText = text.dropLast(1).trim()
-            for (pattern in listOf("yyyyMMddHHmmss", "yyyyMMddHHmm")) {
-                try {
-                    val formatter = SimpleDateFormat(pattern, Locale.US).apply {
-                        isLenient = false
-                        timeZone = TimeZone.getTimeZone("UTC")
-                    }
-                    formatter.parse(utcText)?.let { return it.time }
-                } catch (_: Exception) { }
-            }
+        var text = value.trim()
+        val utc = text.endsWith("Z", ignoreCase = true)
+        if (utc) text = text.dropLast(1)
+        // XMLTV commonly uses +0300; some sources use ISO +03:00.
+        if (text.length >= 6 && text[text.length - 3] == ':' &&
+            (text[text.length - 6] == '+' || text[text.length - 6] == '-')) {
+            text = text.removeRange(text.length - 3, text.length - 2)
         }
-        val patterns = listOf("yyyyMMddHHmmss Z", "yyyyMMddHHmm Z", "yyyyMMddHHmmss", "yyyyMMddHHmm")
-        for (pattern in patterns) {
+        val formatters = timestampFormatters.get()
+        val candidates = when {
+            utc -> if (text.length == 14) intArrayOf(4) else intArrayOf(5)
+            text.length >= 16 && (text[text.length - 5] == '+' || text[text.length - 5] == '-') ->
+                if (text.length >= 20) intArrayOf(0) else intArrayOf(1)
+            else -> if (text.length >= 14) intArrayOf(2, 0) else intArrayOf(3, 1)
+        }
+        for (index in candidates) {
             try {
-                val formatter = SimpleDateFormat(pattern, Locale.US).apply {
-                    isLenient = false
-                    if (!pattern.contains("Z")) timeZone = TimeZone.getDefault()
-                }
-                val parsed = formatter.parse(text) ?: continue
-                return parsed.time
+                formatters[index].parse(text)?.let { return it.time }
             } catch (_: Exception) { }
         }
         return 0L
