@@ -83,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private var epgProgrammes: List<EpgProgramme> = emptyList()
     private var epgLoading = false
     @Volatile private var epgRequestInProgress = false
+    @Volatile private var epgReloadPending = false
     private var isChannelBuffering = false
     private var endedDialogShown = false
     private var endedRetryCount = 0
@@ -1017,7 +1018,12 @@ class MainActivity : AppCompatActivity() {
             updatePlaybackBar()
             return
         }
-        if (epgRequestInProgress) return
+        if (epgRequestInProgress) {
+            // Если пользователь изменил привязку канала во время загрузки,
+            // повторяем запрос после завершения текущего, чтобы новый ID попал в фильтр.
+            if (force) epgReloadPending = true
+            return
+        }
         // Фильтруем большой XMLTV по каналам активного плейлиста. Это не даёт
         // общему лимиту EPG обрезать данные до того, как встретятся нужные tvg-id.
         val playlistEpgIds = channels.flatMap { channel ->
@@ -1026,8 +1032,10 @@ class MainActivity : AppCompatActivity() {
         val playlistEpgNames = channels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
-        val parsedCacheSignature = (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:3")
-            .sorted().joinToString("|").hashCode().let { Integer.toHexString(it) }
+        val parsedCacheSignature = sha256Hex(
+            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:4")
+                .sorted().joinToString("|")
+        )
         epgRequestInProgress = true
         epgLoading = true
         epgProgress = 0
@@ -1045,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 3
+            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 4
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
                 System.currentTimeMillis() - lastUpdate < intervalMs
 
@@ -1111,21 +1119,25 @@ class MainActivity : AppCompatActivity() {
                     .callTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
                 val tempFile = java.io.File(filesDir, "epg_cache.tmp")
-                val etagKey = "epg_http_etag_${url.hashCode()}"
-                val modifiedKey = "epg_http_last_modified_${url.hashCode()}"
+                val etagKey = "epg_http_etag_${sha256Hex(url)}"
+                val modifiedKey = "epg_http_last_modified_${sha256Hex(url)}"
+                val legacyEtagKey = "epg_http_etag_${url.hashCode()}"
+                val legacyModifiedKey = "epg_http_last_modified_${url.hashCode()}"
                 var notModified = false
                 var receivedEtag: String? = null
                 var receivedLastModified: String? = null
                 val requestBuilder = Request.Builder().url(url).header("User-Agent", "IPTVLauncher/1.0")
                 // Условный запрос: сервер может ответить 304, и тогда большой XMLTV не скачивается повторно.
                 if (cacheExists) {
-                    prefs.getString(etagKey, null)?.takeIf { it.isNotBlank() }?.let { requestBuilder.header("If-None-Match", it) }
-                    prefs.getString(modifiedKey, null)?.takeIf { it.isNotBlank() }?.let { requestBuilder.header("If-Modified-Since", it) }
+                    (prefs.getString(etagKey, null) ?: prefs.getString(legacyEtagKey, null))
+                        ?.takeIf { it.isNotBlank() }?.let { requestBuilder.header("If-None-Match", it) }
+                    (prefs.getString(modifiedKey, null) ?: prefs.getString(legacyModifiedKey, null))
+                        ?.takeIf { it.isNotBlank() }?.let { requestBuilder.header("If-Modified-Since", it) }
                 }
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
                         notModified = true
-                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 3).apply()
+                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 4).apply()
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 epgLoading = false
@@ -1195,8 +1207,11 @@ class MainActivity : AppCompatActivity() {
                     .groupBy({ it.first }, { it.second })
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
-                    .putInt("epg_parser_revision", 3)
+                    .putInt("epg_parser_revision", 4)
                     .also { editor ->
+                        // Удаляем старые валидаторы, если сервер больше не присылает их.
+                        editor.remove(etagKey).remove(modifiedKey)
+                            .remove(legacyEtagKey).remove(legacyModifiedKey)
                         receivedEtag?.let { editor.putString(etagKey, it) }
                         receivedLastModified?.let { editor.putString(modifiedKey, it) }
                     }.apply()
@@ -1223,6 +1238,12 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 epgRequestInProgress = false
+                if (epgReloadPending) {
+                    epgReloadPending = false
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) loadEpgIfConfigured(force = true)
+                    }
+                }
             }
         }
     }
@@ -1339,15 +1360,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun channelEpgBindingKey(channel: TvChannel): String =
+        "epg_channel_custom_id_${activePlaylistSlot}_${sha256Hex(channel.url).take(24)}"
+
+    private fun legacyChannelEpgBindingKey(channel: TvChannel): String =
         "epg_channel_custom_id_${activePlaylistSlot}_${channel.url.hashCode()}"
 
     private fun customEpgId(channel: TvChannel): String =
-        prefs.getString(channelEpgBindingKey(channel), "")?.trim().orEmpty()
+        (prefs.getString(channelEpgBindingKey(channel), null)
+            ?: prefs.getString(legacyChannelEpgBindingKey(channel), ""))?.trim().orEmpty()
+
+    private fun channelEpgShiftKey(channel: TvChannel): String =
+        "epg_channel_shift_${activePlaylistSlot}_${sha256Hex(channel.url).take(24)}"
+
+    private fun legacyChannelEpgShiftKey(channel: TvChannel): String =
+        "epg_channel_shift_${activePlaylistSlot}_${channel.url.hashCode()}"
 
     private fun channelEpgShiftMillis(channel: TvChannel): Long {
-        val key = "epg_channel_shift_${activePlaylistSlot}_${channel.url.hashCode()}"
-        return prefs.getInt(key, 0).coerceIn(-12, 12) * 60L * 60L * 1000L
+        val hours = prefs.getInt(channelEpgShiftKey(channel),
+            prefs.getInt(legacyChannelEpgShiftKey(channel), 0)).coerceIn(-12, 12)
+        return hours * 60L * 60L * 1000L
     }
+
+    private fun sha256Hex(value: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     private fun findCurrentAndNext(channel: TvChannel): Pair<EpgProgramme, EpgProgramme?>? {
         val now = System.currentTimeMillis()
@@ -1367,7 +1404,7 @@ class MainActivity : AppCompatActivity() {
         // Смещение применяется только при отображении/поиске, исходный XMLTV-кэш не меняется.
         val adjusted = candidates.map { item ->
             item.copy(startMillis = item.startMillis + shift, endMillis = item.endMillis + shift)
-        }
+        }.sortedBy { it.startMillis }
         val current = adjusted.firstOrNull { now >= it.startMillis && now < it.endMillis } ?: return null
         val next = adjusted.firstOrNull { it.startMillis >= current.endMillis }
         return current to next
@@ -1853,7 +1890,10 @@ class MainActivity : AppCompatActivity() {
                     .setMessage("Укажите точный id из XMLTV. Пустое значение вернёт автоматическое сопоставление по tvg-id и названию.")
                     .setView(editor)
                     .setPositiveButton("Сохранить") { _, _ ->
-                        prefs.edit().putString(channelEpgBindingKey(channel), editor.text.toString().trim()).apply()
+                        prefs.edit()
+                            .putString(channelEpgBindingKey(channel), editor.text.toString().trim())
+                            .remove(legacyChannelEpgBindingKey(channel))
+                            .apply()
                         // Новый ID должен попасть в фильтр парсера, поэтому обновляем EPG.
                         loadEpgIfConfigured(force = true)
                         toast("Сопоставление сохранено")
@@ -1875,14 +1915,20 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Выберите канал для коррекции EPG")
             .setItems(channelNames) { _, index ->
                 val channel = channels.getOrNull(index) ?: return@setItems
-                val key = "epg_channel_shift_${activePlaylistSlot}_${channel.url.hashCode()}"
-                val values = intArrayOf(-3, -2, -1, 0, 1, 2, 3)
-                val labels = arrayOf("−3 часа", "−2 часа", "−1 час", "Без смещения", "+1 час", "+2 часа", "+3 часа")
-                val current = prefs.getInt(key, 0).coerceIn(-3, 3)
+                val key = channelEpgShiftKey(channel)
+                val values = (-12..12).toList().toIntArray()
+                val labels = values.map { hours ->
+                    when {
+                        hours == 0 -> "Без смещения"
+                        hours < 0 -> "−${-hours} ч"
+                        else -> "+${hours} ч"
+                    }
+                }.toTypedArray()
+                val current = prefs.getInt(key, prefs.getInt(legacyChannelEpgShiftKey(channel), 0)).coerceIn(-12, 12)
                 android.app.AlertDialog.Builder(this)
                     .setTitle("Смещение EPG: ${channel.name}")
-                    .setSingleChoiceItems(labels, values.indexOf(current).coerceAtLeast(3)) { dialog, which ->
-                        prefs.edit().putInt(key, values[which]).apply()
+                    .setSingleChoiceItems(labels, values.indexOf(current)) { dialog, which ->
+                        prefs.edit().putInt(key, values[which]).remove(legacyChannelEpgShiftKey(channel)).apply()
                         dialog.dismiss()
                         updatePlaybackBar()
                         refreshProgrammeDetails()

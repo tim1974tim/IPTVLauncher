@@ -18,8 +18,8 @@ android {
         applicationId = "com.example.iptvlauncher"
         minSdk = 23
         targetSdk = 30
-        versionCode = 37
-        versionName = "1.2.5"
+        versionCode = 38
+        versionName = "1.2.6"
     }
 }
 dependencies {

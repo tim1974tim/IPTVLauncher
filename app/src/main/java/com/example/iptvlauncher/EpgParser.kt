@@ -85,10 +85,11 @@ object EpgParser {
                         }
                     }
                 }
-                XmlPullParser.TEXT -> {
-                    if (inDisplayName) displayName.append(parser.text)
-                    if (inTitle) titleText.append(parser.text)
-                    if (inDescription) descriptionText.append(parser.text)
+                XmlPullParser.TEXT, XmlPullParser.CDSECT, XmlPullParser.ENTITY_REF -> {
+                    val chunk = parser.text.orEmpty()
+                    if (inDisplayName) displayName.append(chunk)
+                    if (inTitle) titleText.append(chunk)
+                    if (inDescription) descriptionText.append(chunk)
                 }
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
