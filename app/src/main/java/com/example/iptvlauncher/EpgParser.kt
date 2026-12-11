@@ -128,7 +128,21 @@ object EpgParser {
 
     private fun parseXmltvTime(value: String?): Long {
         if (value.isNullOrBlank()) return 0L
-        val text = value.trim()
+        // XMLTV встречается как с классическим смещением +0300, так и с ISO-формой +03:00.
+        // SimpleDateFormat ожидает для Z формат +0300, поэтому двоеточие удаляется.
+        val text = value.trim().replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+        if (text.endsWith("Z", ignoreCase = true)) {
+            val utcText = text.dropLast(1).trim()
+            for (pattern in listOf("yyyyMMddHHmmss", "yyyyMMddHHmm")) {
+                try {
+                    val formatter = SimpleDateFormat(pattern, Locale.US).apply {
+                        isLenient = false
+                        timeZone = TimeZone.getTimeZone("UTC")
+                    }
+                    formatter.parse(utcText)?.let { return it.time }
+                } catch (_: Exception) { }
+            }
+        }
         val patterns = listOf("yyyyMMddHHmmss Z", "yyyyMMddHHmm Z", "yyyyMMddHHmmss", "yyyyMMddHHmm")
         for (pattern in patterns) {
             try {
