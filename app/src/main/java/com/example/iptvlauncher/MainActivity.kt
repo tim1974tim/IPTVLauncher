@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.widget.*
 import android.net.Uri
 import android.os.Build
+import android.media.AudioManager
 import android.provider.DocumentsContract
 import android.util.Base64
 import org.json.JSONArray
@@ -25,12 +26,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.C
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.ui.PlayerView
@@ -38,6 +41,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import kotlin.concurrent.thread
 
+@OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var playerView: PlayerView
@@ -119,6 +123,44 @@ class MainActivity : AppCompatActivity() {
             runCatching { prefs.edit().putString("diagnostic_log", diagnosticLog.joinToString("\n")).apply() }
         }
         android.util.Log.i("IPTVLauncher", message)
+    }
+
+    /**
+     * Записывает фактические выходные аудиоустройства Android и параметры аудиосистемы.
+     * Это диагностика: метод не меняет маршрутизацию и громкость.
+     */
+    private fun logAudioRouteSnapshot(reason: String) {
+        runCatching {
+            val audioManager = getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager
+            val devices = if (Build.VERSION.SDK_INT >= 23) {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { device ->
+                    val type = when (device.type) {
+                        android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+                        android.media.AudioDeviceInfo.TYPE_HDMI -> "hdmi"
+                        android.media.AudioDeviceInfo.TYPE_HDMI_ARC -> "hdmi_arc"
+                        android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired_headphones"
+                        android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+                        android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bluetooth_a2dp"
+                        android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth_sco"
+                        android.media.AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_device"
+                        android.media.AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+                        else -> "type_${device.type}"
+                    }
+                    "$type(name=${device.productName}, id=${device.id}, channels=${device.channelCounts.joinToString(",")})"
+                }
+            } else {
+                emptyList()
+            }
+            logEvent(
+                "АУДИОМАРШРУТ[$reason]: devices=${devices.joinToString(" | ").ifBlank { "нет данных" }}; " +
+                    "outputSampleRate=${audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE) ?: "?"}; " +
+                    "outputFramesPerBuffer=${audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER) ?: "?"}; " +
+                    "musicVolume=${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)}/" +
+                    "${audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}; musicActive=${audioManager.isMusicActive}"
+            )
+        }.onFailure {
+            logEvent("АУДИОМАРШРУТ[$reason]: ошибка чтения AudioManager: ${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
     private val openFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -320,6 +362,13 @@ class MainActivity : AppCompatActivity() {
                         else -> available
                     }
                     decoderNames.addAll(chosen.map { it.name })
+                    if (mimeType.startsWith("audio/")) {
+                        logEvent(
+                            "АУДИОКОДЕКИ: mime=$mimeType; mode=$decoderMode; " +
+                                "available=${available.joinToString(",") { "${it.name}(hw=${it.hardwareAccelerated},sw=${it.softwareOnly})" }}; " +
+                                "ordered=${chosen.joinToString(",") { it.name }}"
+                        )
+                    }
                     return chosen
                 }
             })
@@ -335,6 +384,143 @@ class MainActivity : AppCompatActivity() {
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(streamDataSourceFactory))
             .build()
+
+        // Расширенная диагностика аудиотракта Media3. Ничего не меняет в декодировании:
+        // фиксирует создание декодера, AudioTrack, начало вывода и ошибки AudioSink.
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                logEvent(
+                    "АУДИОДЕКОДЕР СОЗДАН: name=$decoderName; initMs=$initializationDurationMs; " +
+                        "mediaTimeMs=${eventTime.eventPlaybackPositionMs}"
+                )
+            }
+
+            override fun onAudioDecoderReleased(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String
+            ) {
+                logEvent("АУДИОДЕКОДЕР ОСВОБОЖДЁН: name=$decoderName")
+            }
+
+            override fun onAudioInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
+            ) {
+                logEvent(
+                    "АУДИОФОРМАТ ВХОДА: mime=${format.sampleMimeType}; codecs=${format.codecs}; " +
+                        "channels=${format.channelCount}; sampleRate=${format.sampleRate}; " +
+                        "pcmEncoding=${format.pcmEncoding}; bitrate=${format.averageBitrate}; " +
+                        "language=${format.language}"
+                )
+            }
+
+            override fun onAudioEnabled(
+                eventTime: AnalyticsListener.EventTime,
+                counters: androidx.media3.exoplayer.DecoderCounters
+            ) {
+                counters.ensureUpdated()
+                logEvent(
+                    "АУДИОРЕНДЕРЕР ВКЛЮЧЁН: decoderInit=${counters.decoderInitCount}; " +
+                        "queuedInput=${counters.queuedInputBufferCount}"
+                )
+                logAudioRouteSnapshot("audio_enabled")
+            }
+
+            override fun onAudioDisabled(
+                eventTime: AnalyticsListener.EventTime,
+                counters: androidx.media3.exoplayer.DecoderCounters
+            ) {
+                counters.ensureUpdated()
+                logEvent(
+                    "АУДИОРЕНДЕРЕР ВЫКЛЮЧЕН: decoderInit=${counters.decoderInitCount}; " +
+                        "decoderRelease=${counters.decoderReleaseCount}; " +
+                        "queuedInput=${counters.queuedInputBufferCount}; " +
+                        "renderedOutput=${counters.renderedOutputBufferCount}; " +
+                        "skippedOutput=${counters.skippedOutputBufferCount}"
+                )
+            }
+
+            override fun onAudioTrackInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig
+            ) {
+                logEvent("AUDIOTRACK СОЗДАН: sampleRate=${audioTrackConfig.sampleRate}; channelConfig=${audioTrackConfig.channelConfig}; encoding=${audioTrackConfig.encoding}; bufferBytes=${audioTrackConfig.bufferSize}; tunneling=${audioTrackConfig.tunneling}; offload=${audioTrackConfig.offload}")
+                logAudioRouteSnapshot("track_initialized")
+            }
+
+            override fun onAudioTrackReleased(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig
+            ) {
+                logEvent("AUDIOTRACK ОСВОБОЖДЁН: sampleRate=${audioTrackConfig.sampleRate}; channelConfig=${audioTrackConfig.channelConfig}; encoding=${audioTrackConfig.encoding}; bufferBytes=${audioTrackConfig.bufferSize}; tunneling=${audioTrackConfig.tunneling}; offload=${audioTrackConfig.offload}")
+            }
+
+            override fun onAudioPositionAdvancing(
+                eventTime: AnalyticsListener.EventTime,
+                playoutStartSystemTimeMs: Long
+            ) {
+                logEvent(
+                    "АУДИОВЫВОД НАЧАЛСЯ: playoutStart=$playoutStartSystemTimeMs; " +
+                        "mediaTimeMs=${eventTime.eventPlaybackPositionMs}"
+                )
+            }
+
+            override fun onAudioUnderrun(
+                eventTime: AnalyticsListener.EventTime,
+                bufferSize: Int,
+                bufferSizeMs: Long,
+                elapsedSinceLastFeedMs: Long
+            ) {
+                logEvent(
+                    "АУДИО UNDERRUN: bufferBytes=$bufferSize; bufferMs=$bufferSizeMs; " +
+                        "elapsedSinceFeedMs=$elapsedSinceLastFeedMs"
+                )
+            }
+
+            override fun onAudioSinkError(
+                eventTime: AnalyticsListener.EventTime,
+                audioSinkError: Exception
+            ) {
+                logEvent(
+                    "ОШИБКА AUDIOSINK: ${audioSinkError.javaClass.name}: ${audioSinkError.message}; " +
+                        "cause=${audioSinkError.cause?.javaClass?.name}: ${audioSinkError.cause?.message}"
+                )
+            }
+
+            override fun onAudioCodecError(
+                eventTime: AnalyticsListener.EventTime,
+                audioCodecError: Exception
+            ) {
+                logEvent(
+                    "ОШИБКА АУДИОДЕКОДЕРА: ${audioCodecError.javaClass.name}: ${audioCodecError.message}; " +
+                        "cause=${audioCodecError.cause?.javaClass?.name}: ${audioCodecError.cause?.message}"
+                )
+            }
+
+            override fun onAudioSessionIdChanged(
+                eventTime: AnalyticsListener.EventTime,
+                audioSessionId: Int
+            ) {
+                logEvent("АУДИОСЕССИЯ: id=$audioSessionId")
+            }
+
+            override fun onAudioAttributesChanged(
+                eventTime: AnalyticsListener.EventTime,
+                audioAttributes: androidx.media3.common.AudioAttributes
+            ) {
+                logEvent(
+                    "АУДИОАТРИБУТЫ: usage=${audioAttributes.usage}; " +
+                        "contentType=${audioAttributes.contentType}; flags=${audioAttributes.flags}"
+                )
+            }
+        })
+
         // Восстанавливаем журнал предыдущего запуска, чтобы его можно было открыть после перезапуска.
         prefs.getString("diagnostic_log", "")?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(500)?.let {
             synchronized(diagnosticLog) { diagnosticLog.addAll(it) }
@@ -417,6 +603,7 @@ class MainActivity : AppCompatActivity() {
         })
         root = FrameLayout(this).apply { setBackgroundColor(0xFF090B10.toInt()) }
         logEvent("Запуск приложения; устройство=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}; Android ${android.os.Build.VERSION.RELEASE}; движок=ExoPlayer/Media3; режим декодера=$decoderMode")
+        logAudioRouteSnapshot("app_start")
         playerView = PlayerView(this).apply {
             player = this@MainActivity.player
             useController = false
