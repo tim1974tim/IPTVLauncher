@@ -321,8 +321,8 @@ class MainActivity : AppCompatActivity() {
             .setAllowCrossProtocolRedirects(true)
         // Режим выбирается пользователем в меню декодера.
         // 0 auto; 1 hardware preferred; 2 hardware only; 3 software preferred;
-        // 4 software only; 5 standard selector + Media3 decoder fallback.
-        val decoderMode = prefs.getInt("video_decoder_mode", 0).coerceIn(0, 5)
+        // 4 software only; 5 standard selector + Media3 decoder fallback; 6 software audio preferred, hardware video preferred.
+        val decoderMode = prefs.getInt("video_decoder_mode", 0).coerceIn(0, 6)
         // IPTV streams can contain AC3/E-AC3/DTS 5.1 tracks. Some Android TV firmware
         // advertises HDMI passthrough even when the actual TV/audio route cannot decode it,
         // which results in completely silent playback. Build the sink without a Context and
@@ -359,6 +359,9 @@ class MainActivity : AppCompatActivity() {
                         2 -> hardware
                         3 -> software + hardware
                         4 -> software
+                        // Диагностический режим: программный декодер пробуется только для звука.
+                        // Видео остаётся с аппаратным приоритетом, чтобы не перегружать приставку.
+                        6 -> if (mimeType.startsWith("audio/")) software + hardware else hardware + software
                         else -> available
                     }
                     decoderNames.addAll(chosen.map { it.name })
@@ -2347,7 +2350,8 @@ class MainActivity : AppCompatActivity() {
             "Только аппаратный — без программных декодеров",
             "Программный — программные декодеры в приоритете",
             "Только программный — без аппаратных декодеров",
-            "Аппаратный с резервным — разрешить fallback Media3"
+            "Аппаратный с резервным — разрешить fallback Media3",
+            "Программный приоритет только для звука (видео аппаратное)"
         )
         val descriptions = arrayOf(
             "Android сам выбирает подходящий декодер.",
@@ -2355,9 +2359,10 @@ class MainActivity : AppCompatActivity() {
             "Оставляются только декодеры, которые Android пометил как аппаратные. Если подходящего нет, канал может не запуститься.",
             "Сначала предлагаются программные декодеры; аппаратные остаются запасным вариантом.",
             "Оставляются только декодеры, которые Android пометил как программные. Если подходящего нет, канал может не запуститься.",
-            "Используется обычный список Android и разрешается резервный декодер при ошибке инициализации. Этот режим не гарантирует восстановление зависшей картинки."
+            "Используется обычный список Android и разрешается резервный декодер при ошибке инициализации. Этот режим не гарантирует восстановление зависшей картинки.",
+            "Программные декодеры ставятся первыми только для аудиодорожек (например, AC3). Для видео сохраняется аппаратный приоритет, чтобы не вызывать торможение изображения. Если программного аудиодекодера нет, используется аппаратный."
         )
-        val current = prefs.getInt("video_decoder_mode", 0).coerceIn(0, 5)
+        val current = prefs.getInt("video_decoder_mode", 0).coerceIn(0, 6)
         android.app.AlertDialog.Builder(this)
             .setTitle("Режим видеодекодера")
             .setSingleChoiceItems(options, current) { dialog, which ->
