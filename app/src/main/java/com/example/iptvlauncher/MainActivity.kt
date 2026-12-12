@@ -680,7 +680,6 @@ class MainActivity : AppCompatActivity() {
         toast("Загрузка плейлиста…")
         thread(name = "playlist-download") {
             try {
-                logEvent("EPG NETWORK: conditional refresh started; cacheExists=$cacheExists")
                 val client = OkHttpClient.Builder()
                     .connectTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
