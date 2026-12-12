@@ -342,7 +342,7 @@ class MainActivity : AppCompatActivity() {
                     .build()
             }
         }.setEnableDecoderFallback(decoderMode == 5)
-        if (decoderMode in 1..4) {
+        if (decoderMode in 1..4 || decoderMode == 6) {
             renderersFactory.setMediaCodecSelector(object : MediaCodecSelector {
                 override fun getDecoderInfos(
                     mimeType: String,
