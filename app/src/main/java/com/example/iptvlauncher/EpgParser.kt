@@ -37,25 +37,28 @@ object EpgParser {
     }
 
     /**
-     * Разбирает XMLTV, сохраняя передачи только для каналов текущего плейлиста.
-     * XMLTV может содержать сотни тысяч передач для тысяч каналов; глобальный
-     * лимит без фильтрации обрезал файл до того, как парсер доходил до нужных ID.
+     * Потоково разбирает XMLTV и передаёт каждую подходящую передачу вызывающему коду.
+     * Ненужные programme-элементы пропускаются целиком: для них не создаются строки,
+     * не разбираются даты и не выделяются объекты EpgProgramme.
      */
-    fun parse(
+    fun parseTo(
         xml: InputStream,
         wantedChannelIds: Set<String>? = null,
         wantedChannelNames: Set<String>? = null,
-        onProgress: ((Long) -> Unit)? = null
-    ): List<EpgProgramme> {
+        onProgress: ((Long) -> Unit)? = null,
+        onProgramme: (EpgProgramme) -> Unit
+    ): Int {
         val progressInput = if (onProgress != null) CountingInputStream(xml, onProgress) else xml
         val parser = Xml.newPullParser()
+        runCatching { parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false) }
+        // XMLTV из реальных источников иногда содержит отдельные некорректные элементы.
+        runCatching { parser.setFeature("http://xmlpull.org/v1/doc/features.html#relaxed", true) }
         parser.setInput(progressInput, null)
-        val names = mutableMapOf<String, MutableList<String>>()
+        val names = HashMap<String, MutableList<String>>()
         val wantedIds = wantedChannelIds.orEmpty().map { normalizeId(it) }.filter { it.isNotBlank() }.toSet()
         val wantedNames = wantedChannelNames.orEmpty().map { normalizeName(it) }.filter { it.isNotBlank() }.toSet()
         val filterEnabled = wantedIds.isNotEmpty() || wantedNames.isNotEmpty()
         val selectedChannelIds = wantedIds.toMutableSet()
-        val result = mutableListOf<EpgProgramme>()
         var event = ""
         var channelId = ""
         var start = 0L
@@ -69,43 +72,43 @@ object EpgParser {
         var includeCurrentProgramme = true
         var displayName = StringBuilder()
         var titleText = StringBuilder()
-        // После фильтрации сохраняются только передачи каналов активного плейлиста.
-        while (parser.eventType != XmlPullParser.END_DOCUMENT && result.size < 750000) {
+        var count = 0
+
+        while (parser.eventType != XmlPullParser.END_DOCUMENT && count < 750000) {
             when (parser.eventType) {
-                XmlPullParser.START_TAG -> {
-                    when (parser.name) {
-                        "channel" -> {
-                            event = "channel"
-                            channelId = parser.getAttributeValue(null, "id") ?: ""
-                        }
-                        "programme" -> {
-                            event = "programme"
-                            channelId = parser.getAttributeValue(null, "channel") ?: ""
-                            includeCurrentProgramme = !filterEnabled || normalizeId(channelId) in selectedChannelIds
-                            // Не разбираем даты у передач каналов, которых нет в плейлисте.
-                            // На больших XMLTV это экономит сотни тысяч операций форматирования.
-                            if (includeCurrentProgramme) {
-                                start = parseXmltvTime(parser.getAttributeValue(null, "start"))
-                                stop = parseXmltvTime(parser.getAttributeValue(null, "stop"))
-                            } else {
-                                start = 0L
-                                stop = 0L
-                            }
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "channel" -> {
+                        event = "channel"
+                        channelId = parser.getAttributeValue(null, "id") ?: ""
+                    }
+                    "programme" -> {
+                        event = "programme"
+                        channelId = parser.getAttributeValue(null, "channel") ?: ""
+                        includeCurrentProgramme = !filterEnabled || normalizeId(channelId) in selectedChannelIds
+                        if (!includeCurrentProgramme) {
+                            // Быстро пролистываем весь элемент, не создавая текстовых буферов и дат.
+                            skipElement(parser)
+                            event = ""
+                        } else {
+                            start = parseXmltvTime(parser.getAttributeValue(null, "start"))
+                            stop = parseXmltvTime(parser.getAttributeValue(null, "stop"))
                             title = ""
                             description = ""
+                            inTitle = false
+                            inDescription = false
                         }
-                        "display-name" -> if (event == "channel") {
-                            inDisplayName = true
-                            displayName = StringBuilder()
-                        }
-                        "title" -> if (event == "programme" && includeCurrentProgramme) {
-                            inTitle = true
-                            titleText = StringBuilder()
-                        }
-                        "desc" -> if (event == "programme" && includeCurrentProgramme) {
-                            inDescription = true
-                            descriptionText = StringBuilder()
-                        }
+                    }
+                    "display-name" -> if (event == "channel") {
+                        inDisplayName = true
+                        displayName = StringBuilder()
+                    }
+                    "title" -> if (event == "programme" && includeCurrentProgramme) {
+                        inTitle = true
+                        titleText = StringBuilder()
+                    }
+                    "desc" -> if (event == "programme" && includeCurrentProgramme) {
+                        inDescription = true
+                        descriptionText = StringBuilder()
                     }
                 }
                 XmlPullParser.TEXT, XmlPullParser.CDSECT, XmlPullParser.ENTITY_REF -> {
@@ -114,35 +117,64 @@ object EpgParser {
                     if (inTitle) titleText.append(chunk)
                     if (inDescription) descriptionText.append(chunk)
                 }
-                XmlPullParser.END_TAG -> {
-                    when (parser.name) {
-                        "display-name" -> if (inDisplayName) {
-                            val name = displayName.toString().trim()
-                            names.getOrPut(channelId) { mutableListOf() }.add(name)
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "display-name" -> if (inDisplayName) {
+                        val name = displayName.toString().trim()
+                        if (name.isNotEmpty()) {
+                            names.getOrPut(channelId) { ArrayList(2) }.add(name)
                             if (normalizeName(name) in wantedNames) selectedChannelIds.add(normalizeId(channelId))
-                            inDisplayName = false
                         }
-                        "title" -> if (inTitle) {
-                            title = titleText.toString().trim()
-                            inTitle = false
+                        inDisplayName = false
+                    }
+                    "title" -> if (inTitle) {
+                        title = titleText.toString().trim()
+                        inTitle = false
+                    }
+                    "desc" -> if (inDescription) {
+                        description = descriptionText.toString().trim()
+                        inDescription = false
+                    }
+                    "channel" -> {
+                        event = ""
+                        inDisplayName = false
+                    }
+                    "programme" -> {
+                        if (includeCurrentProgramme && channelId.isNotBlank() && title.isNotBlank() && start > 0L && stop > start) {
+                            onProgramme(EpgProgramme(channelId, names[channelId]?.toList().orEmpty(), title, description, start, stop))
+                            count++
                         }
-                        "desc" -> if (inDescription) {
-                            description = descriptionText.toString().trim()
-                            inDescription = false
-                        }
-                        "channel" -> event = ""
-                        "programme" -> {
-                            if (includeCurrentProgramme && channelId.isNotBlank() && title.isNotBlank() && start > 0L && stop > start) {
-                                result += EpgProgramme(channelId, names[channelId]?.toList().orEmpty(), title, description, start, stop)
-                            }
-                            event = ""
-                        }
+                        event = ""
+                        inTitle = false
+                        inDescription = false
                     }
                 }
             }
             parser.next()
         }
+        return count
+    }
+
+    /** Совместимая обёртка для небольших тестов и вспомогательных вызовов. */
+    fun parse(
+        xml: InputStream,
+        wantedChannelIds: Set<String>? = null,
+        wantedChannelNames: Set<String>? = null,
+        onProgress: ((Long) -> Unit)? = null
+    ): List<EpgProgramme> {
+        val result = ArrayList<EpgProgramme>()
+        parseTo(xml, wantedChannelIds, wantedChannelNames, onProgress) { result.add(it) }
         return result
+    }
+
+    private fun skipElement(parser: XmlPullParser) {
+        var currentDepth = 1
+        while (currentDepth > 0) {
+            when (parser.next()) {
+                XmlPullParser.START_TAG -> currentDepth++
+                XmlPullParser.END_TAG -> currentDepth--
+                XmlPullParser.END_DOCUMENT -> return
+            }
+        }
     }
 
     /** Counts decompressed XML bytes consumed by XmlPullParser and reports in 1 MiB steps. */
