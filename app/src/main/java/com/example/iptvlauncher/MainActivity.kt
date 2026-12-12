@@ -436,9 +436,20 @@ class MainActivity : AppCompatActivity() {
                 enableFloatOutput: Boolean,
                 enableAudioOutputPlaybackParams: Boolean
             ): AudioSink {
-                logEvent("Аудиовывод: принудительный PCM stereo; encoded passthrough отключён")
+                // Используем реальные возможности текущего HDMI/аудиомаршрута Android.
+                // Если прошивка и подключённый телевизор/ресивер объявляют AC3 passthrough,
+                // Media3 сможет передать AC3 напрямую, минуя проблемный OMX.amlogic AC3 decoder,
+                // который на Vontar X3 в диагностике выдавал полностью нулевой PCM.
+                val audioCapabilities = AudioCapabilities.getCapabilities(context)
+                logEvent(
+                    "Аудиовывод: системные возможности маршрута; " +
+                        "AC3=${audioCapabilities.supportsEncoding(C.ENCODING_AC3)}; " +
+                        "EAC3=${audioCapabilities.supportsEncoding(C.ENCODING_E_AC3)}; " +
+                        "DTS=${audioCapabilities.supportsEncoding(C.ENCODING_DTS)}; " +
+                        "проверка PCM/bitstream по HDMI"
+                )
                 return DefaultAudioSink.Builder()
-                    .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                    .setAudioCapabilities(audioCapabilities)
                     // Прозрачный PCM-процессор: копирует данные без преобразования,
                     // одновременно считает ненулевые сэмплы и пиковый уровень после декодера.
                     .setAudioProcessors(arrayOf(PcmDiagnosticsAudioProcessor { line -> logEvent(line) }))
@@ -464,7 +475,16 @@ class MainActivity : AppCompatActivity() {
                         4 -> software
                         // Диагностический режим: программный декодер пробуется только для звука.
                         // Видео остаётся с аппаратным приоритетом, чтобы не перегружать приставку.
-                        6 -> if (mimeType.startsWith("audio/")) software + hardware else hardware + software
+                        6 -> if (mimeType.startsWith("audio/")) {
+                            // На Android 9 некоторые vendor OMX-кодеки помечаются softwareOnly=true,
+                            // хотя фактически являются аппаратными/прошивочными. Не считать OMX.amlogic
+                            // программным декодером только по этому флагу.
+                            val genuineSoftware = available.filter {
+                                it.name.startsWith("OMX.google.", ignoreCase = true) ||
+                                    it.name.startsWith("c2.android.", ignoreCase = true)
+                            }
+                            genuineSoftware + available.filterNot { it in genuineSoftware }
+                        } else hardware + software
                         else -> available
                     }
                     decoderNames.addAll(chosen.map { it.name })
@@ -495,13 +515,15 @@ class MainActivity : AppCompatActivity() {
             ).forEach { mime ->
                 runCatching {
                     val available = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, false, false)
-                    val software = available.filter { it.softwareOnly }
-                    val hardware = available.filter { it.hardwareAccelerated }
-                    val ordered = software + hardware + available.filter { !it.softwareOnly && !it.hardwareAccelerated }
+                    val genuineSoftware = available.filter {
+                        it.name.startsWith("OMX.google.", ignoreCase = true) ||
+                            it.name.startsWith("c2.android.", ignoreCase = true)
+                    }
+                    val ordered = genuineSoftware + available.filterNot { it in genuineSoftware }
                     logEvent(
                         "АУДИОКОДЕКИ STARTUP: mime=$mime; mode=$decoderMode; " +
                             "available=${available.joinToString(",") { "${it.name}(hw=${it.hardwareAccelerated},sw=${it.softwareOnly})" }}; " +
-                            "softwareFirst=${ordered.joinToString(",") { it.name }}"
+                            "androidSoftwareFirst=${ordered.joinToString(",") { it.name }}"
                     )
                 }.onFailure {
                     logEvent("АУДИОКОДЕКИ STARTUP ERROR: mime=$mime; ${it.javaClass.simpleName}: ${it.message}")
