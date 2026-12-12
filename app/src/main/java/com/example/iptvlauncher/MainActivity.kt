@@ -19,8 +19,13 @@ import java.util.Locale
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
+import androidx.media3.common.C
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -208,8 +213,25 @@ class MainActivity : AppCompatActivity() {
         // 0 auto; 1 hardware preferred; 2 hardware only; 3 software preferred;
         // 4 software only; 5 standard selector + Media3 decoder fallback.
         val decoderMode = prefs.getInt("video_decoder_mode", 0).coerceIn(0, 5)
-        val renderersFactory = DefaultRenderersFactory(this)
-            .setEnableDecoderFallback(decoderMode == 5)
+        // IPTV streams can contain AC3/E-AC3/DTS 5.1 tracks. Some Android TV firmware
+        // advertises HDMI passthrough even when the actual TV/audio route cannot decode it,
+        // which results in completely silent playback. Build the sink without a Context and
+        // expose only the default PCM capabilities: Media3 must decode compressed audio to PCM
+        // instead of sending encoded 5.1 bitstreams through passthrough. The default capability
+        // layout is stereo, so multichannel decoder output is requested as 2-channel audio.
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            @Suppress("DEPRECATION")
+            override fun buildAudioSink(
+                context: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParams: Boolean
+            ): AudioSink {
+                logEvent("Аудиовывод: принудительный PCM stereo; encoded passthrough отключён")
+                return DefaultAudioSink.Builder()
+                    .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                    .build()
+            }
+        }.setEnableDecoderFallback(decoderMode == 5)
         if (decoderMode in 1..4) {
             renderersFactory.setMediaCodecSelector(object : MediaCodecSelector {
                 override fun getDecoderInfos(
@@ -250,6 +272,28 @@ class MainActivity : AppCompatActivity() {
             synchronized(diagnosticLog) { diagnosticLog.addAll(it) }
         }
         player.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                val audioLines = mutableListOf<String>()
+                tracks.groups.forEachIndexed { groupIndex, group ->
+                    if (group.type == C.TRACK_TYPE_AUDIO) {
+                        for (trackIndex in 0 until group.length) {
+                            val format = group.getTrackFormat(trackIndex)
+                            audioLines.add(
+                                "group=$groupIndex track=$trackIndex selected=${group.isTrackSelected(trackIndex)} " +
+                                    "supported=${group.isTrackSupported(trackIndex)} mime=${format.sampleMimeType ?: "?"} " +
+                                    "codecs=${format.codecs ?: "?"} channels=${format.channelCount} " +
+                                    "sampleRate=${format.sampleRate} language=${format.language ?: "?"}"
+                            )
+                        }
+                    }
+                }
+                if (audioLines.isEmpty()) {
+                    logEvent("АУДИОДОРОЖКИ: Media3 не обнаружил аудиодорожек в текущем потоке")
+                } else {
+                    logEvent("АУДИОДОРОЖКИ: ${audioLines.joinToString(" | ")}")
+                }
+            }
+
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 logEvent("Размер видео: ${videoSize.width}x${videoSize.height}; pixelRatio=${videoSize.pixelWidthHeightRatio}")
             }
