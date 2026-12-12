@@ -12,10 +12,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
@@ -75,6 +78,7 @@ class MainActivity : AppCompatActivity() {
     private var setupFocusIndex = 0
     private var pendingBackupJson: JSONObject? = null
     private var pendingBackupContent: String? = null
+    private var pendingDiagnosticContent: String? = null
     private var restoreOfferDialog: android.app.AlertDialog? = null
     private var restoreOfferButton: Button? = null
     private var setupWrapper: FrameLayout? = null
@@ -132,6 +136,7 @@ class MainActivity : AppCompatActivity() {
         val content = pendingBackupContent
         pendingBackupContent = null
         if (uri != null && content != null) {
+            rememberBackupDirectory(uri)
             thread(name = "settings-backup-write") {
                 val result = runCatching {
                     contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(content) }
@@ -145,8 +150,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Диагностический журнал создаётся через SAF в той же папке, где пользователь
+    // в последний раз сохранял резервную копию настроек.
+    private val createDiagnosticFile = registerForActivityResult(object : ActivityResultContract<String, Uri?>() {
+        override fun createIntent(context: android.content.Context, input: String): Intent {
+            return Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TITLE, input)
+                if (Build.VERSION.SDK_INT >= 26) {
+                    prefs.getString("settings_backup_directory_uri", null)?.let { saved ->
+                        runCatching { putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(saved)) }
+                    }
+                }
+            }
+        }
+
+        override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
+            if (resultCode == android.app.Activity.RESULT_OK) intent?.data else null
+    }) { uri ->
+        val content = pendingDiagnosticContent
+        pendingDiagnosticContent = null
+        if (uri != null && content != null) {
+            rememberBackupDirectory(uri)
+            thread(name = "diagnostic-log-write") {
+                val result = runCatching {
+                    contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(content) }
+                        ?: throw java.io.IOException("Не удалось открыть файл журнала для записи")
+                }
+                runOnUiThread {
+                    if (result.isSuccess) toast("Файл журнала сохранён рядом с резервной копией настроек")
+                    else toast("Не удалось сохранить журнал: ${result.exceptionOrNull()?.message ?: "ошибка"}")
+                }
+            }
+        }
+    }
+
+    private fun rememberBackupDirectory(fileUri: Uri) {
+        // Сохраняем URI выбранного файла и пытаемся получить URI его родительской папки.
+        // EXTRA_INITIAL_URI позволит следующему диалогу сохранения открыться в этой папке.
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                fileUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        runCatching {
+            val documentId = DocumentsContract.getDocumentId(fileUri)
+            val slash = documentId.lastIndexOf('/')
+            val parentId = when {
+                slash >= 0 -> documentId.substring(0, slash)
+                documentId.contains(':') -> documentId.substringBefore(':') + ":"
+                else -> null
+            }
+            val editor = prefs.edit().putString("settings_backup_last_file_uri", fileUri.toString())
+            if (!parentId.isNullOrBlank() && !fileUri.authority.isNullOrBlank()) {
+                val parentUri = DocumentsContract.buildDocumentUri(fileUri.authority!!, parentId)
+                editor.putString("settings_backup_directory_uri", parentUri.toString())
+            }
+            editor.apply()
+        }
+    }
+
     private val openBackupFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            rememberBackupDirectory(uri)
             thread(name = "settings-backup-read") {
                 val parsed = runCatching {
                     val text = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
@@ -2070,10 +2138,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Журнал ошибок и событий (${snapshot.size})")
             .setView(scroll)
             .setPositiveButton("Закрыть", null)
-            .setNeutralButton("Копировать") { _, _ ->
-                val clipboard = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("IPTVLauncher log", content))
-                toast("Журнал скопирован")
+            .setNeutralButton("Сохранить файл") { _, _ ->
+                pendingDiagnosticContent = content
+                val fileName = "IPTVLauncher-log-${java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(java.util.Date())}.txt"
+                createDiagnosticFile.launch(fileName)
             }
             .setNegativeButton("Очистить") { _, _ ->
                 synchronized(diagnosticLog) { diagnosticLog.clear() }
