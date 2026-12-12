@@ -29,6 +29,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -40,6 +42,104 @@ import androidx.media3.ui.PlayerView
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import kotlin.concurrent.thread
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+
+/**
+ * Прозрачный диагностический AudioProcessor. Не меняет формат и содержимое PCM:
+ * копирует входной буфер на выход, считая ненулевые PCM-сэмплы и peak.
+ */
+@OptIn(UnstableApi::class)
+private class PcmDiagnosticsAudioProcessor(
+    private val emit: (String) -> Unit
+) : BaseAudioProcessor() {
+    private var configuredEncoding: Int = C.ENCODING_INVALID
+    private var configuredSampleRate: Int = -1
+    private var configuredChannels: Int = -1
+    private var totalBuffers = 0L
+    private var totalBytes = 0L
+    private var totalSamples = 0L
+    private var nonZeroSamples = 0L
+    private var peakValue = 0.0
+    private var lastReportMs = 0L
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        configuredEncoding = inputAudioFormat.encoding
+        configuredSampleRate = inputAudioFormat.sampleRate
+        configuredChannels = inputAudioFormat.channelCount
+        totalBuffers = 0L
+        totalBytes = 0L
+        totalSamples = 0L
+        nonZeroSamples = 0L
+        peakValue = 0.0
+        lastReportMs = android.os.SystemClock.elapsedRealtime()
+        emit(
+            "PCM ДИАГНОСТИКА CONFIG: sampleRate=$configuredSampleRate; " +
+                "channels=$configuredChannels; encoding=$configuredEncoding"
+        )
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val byteCount = inputBuffer.remaining()
+        if (byteCount == 0) return
+
+        val scan = inputBuffer.duplicate().order(ByteOrder.nativeOrder())
+        when (configuredEncoding) {
+            C.ENCODING_PCM_16BIT -> {
+                while (scan.remaining() >= 2) {
+                    val value = scan.short.toInt()
+                    totalSamples++
+                    val magnitude = abs(value).toDouble() / 32768.0
+                    if (value != 0) nonZeroSamples++
+                    if (magnitude > peakValue) peakValue = magnitude
+                }
+            }
+            C.ENCODING_PCM_FLOAT -> {
+                while (scan.remaining() >= 4) {
+                    val value = scan.float.toDouble()
+                    totalSamples++
+                    val magnitude = abs(value)
+                    if (magnitude > 0.000001) nonZeroSamples++
+                    if (magnitude > peakValue) peakValue = magnitude
+                }
+            }
+            C.ENCODING_PCM_8BIT -> {
+                while (scan.hasRemaining()) {
+                    val value = (scan.get().toInt() and 0xFF) - 128
+                    totalSamples++
+                    val magnitude = abs(value).toDouble() / 128.0
+                    if (value != 0) nonZeroSamples++
+                    if (magnitude > peakValue) peakValue = magnitude
+                }
+            }
+            else -> {
+                // Для редких PCM-форматов сохраняем общие счётчики байтов;
+                // содержимое и позицию исходного буфера не меняем.
+            }
+        }
+        totalBuffers++
+        totalBytes += byteCount
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastReportMs >= 2_000L) {
+            val percent = if (totalSamples > 0) nonZeroSamples * 100.0 / totalSamples else -1.0
+            emit(
+                "PCM ДИАГНОСТИКА DATA: encoding=$configuredEncoding; sampleRate=$configuredSampleRate; " +
+                    "channels=$configuredChannels; buffers=$totalBuffers; bytes=$totalBytes; " +
+                    "samples=$totalSamples; nonZero=$nonZeroSamples; " +
+                    "nonZeroPercent=${if (percent >= 0) String.format(Locale.US, "%.2f", percent) else "n/a"}; " +
+                    "peak=${String.format(Locale.US, "%.6f", peakValue)}"
+            )
+            lastReportMs = now
+        }
+
+        val outputBuffer = replaceOutputBuffer(byteCount)
+        outputBuffer.put(inputBuffer)
+        outputBuffer.flip()
+    }
+}
 
 @OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
@@ -339,10 +439,13 @@ class MainActivity : AppCompatActivity() {
                 logEvent("Аудиовывод: принудительный PCM stereo; encoded passthrough отключён")
                 return DefaultAudioSink.Builder()
                     .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                    // Прозрачный PCM-процессор: копирует данные без преобразования,
+                    // одновременно считает ненулевые сэмплы и пиковый уровень после декодера.
+                    .setAudioProcessors(arrayOf(PcmDiagnosticsAudioProcessor { line -> logEvent(line) }))
                     .build()
             }
         }.setEnableDecoderFallback(decoderMode == 5)
-        if (decoderMode in 1..4) {
+        if (decoderMode in 1..4 || decoderMode == 6) {
             renderersFactory.setMediaCodecSelector(object : MediaCodecSelector {
                 override fun getDecoderInfos(
                     mimeType: String,
@@ -383,6 +486,29 @@ class MainActivity : AppCompatActivity() {
                     .forEach { mime -> selector.getDecoderInfos(mime, false, false).forEach { decoderNames.add(it.name) } }
             }
         }
+        // Независимая проверка списка кодеков при старте. В отличие от callback
+        // MediaCodecSelector, эта запись не зависит от того, вызвал ли его Media3.
+        if (decoderMode == 6) {
+            listOf(
+                "audio/ac3", "audio/eac3", "audio/mp4a-latm", "audio/aac",
+                "audio/opus", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/true-hd"
+            ).forEach { mime ->
+                runCatching {
+                    val available = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, false, false)
+                    val software = available.filter { it.softwareOnly }
+                    val hardware = available.filter { it.hardwareAccelerated }
+                    val ordered = software + hardware + available.filter { !it.softwareOnly && !it.hardwareAccelerated }
+                    logEvent(
+                        "АУДИОКОДЕКИ STARTUP: mime=$mime; mode=$decoderMode; " +
+                            "available=${available.joinToString(",") { "${it.name}(hw=${it.hardwareAccelerated},sw=${it.softwareOnly})" }}; " +
+                            "softwareFirst=${ordered.joinToString(",") { it.name }}"
+                    )
+                }.onFailure {
+                    logEvent("АУДИОКОДЕКИ STARTUP ERROR: mime=$mime; ${it.javaClass.simpleName}: ${it.message}")
+                }
+            }
+        }
+
         player = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(streamDataSourceFactory))
