@@ -680,6 +680,7 @@ class MainActivity : AppCompatActivity() {
         toast("Загрузка плейлиста…")
         thread(name = "playlist-download") {
             try {
+                logEvent("EPG NETWORK: conditional refresh started; cacheExists=$cacheExists")
                 val client = OkHttpClient.Builder()
                     .connectTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
@@ -1054,8 +1055,9 @@ class MainActivity : AppCompatActivity() {
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
             val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 9
-            val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L &&
-                System.currentTimeMillis() - lastUpdate < intervalMs
+            val cacheAgeMs = if (lastUpdate > 0L) (System.currentTimeMillis() - lastUpdate).coerceAtLeast(0L) else Long.MAX_VALUE
+            val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L && cacheAgeMs < intervalMs
+            logEvent("EPG CACHE CHECK: exists=$cacheExists; bytes=${if (cacheFile.exists()) cacheFile.length() else 0L}; urlMatch=${cachedUrl == url}; parserRevision=${prefs.getInt("epg_parser_revision", 0)}; ageMs=$cacheAgeMs; intervalMs=$intervalMs; fresh=$isFresh; force=$force; index=$parsedCacheSignature")
 
             // Сначала читаем локальную копию: телепрограмма доступна даже без интернета.
             if (cacheExists) {
@@ -1065,25 +1067,21 @@ class MainActivity : AppCompatActivity() {
                     // Отдельный быстрый кэш на набор каналов: при переключении плейлиста
                     // данные другого списка не будут ошибочно считаться полными.
                     val parsedCache = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.parsed")
+                    val readStartedAt = System.currentTimeMillis()
                     val cachedProgrammes = try {
-                        val cached = readParsedEpgCache(parsedCache)
-                        val cachedIds = cached.map { normalizeEpgId(it.channelId) }.toSet()
-                        val cachedNames = cached.flatMap { it.channelNames }.map { normalizeEpgName(it) }.toSet()
-                        val expectedIds = playlistEpgIds.map { normalizeEpgId(it) }.toSet()
-                        val expectedNames = playlistEpgNames.map { normalizeEpgName(it) }.toSet()
-                        // Не доверяем формально исправному, но неполному старому индексу.
-                        // Если в нём нет ни одного канала текущего плейлиста, пересобираем его из XMLTV.
-                        if (cachedIds.intersect(expectedIds).isEmpty() && cachedNames.intersect(expectedNames).isEmpty()) {
-                            logEvent("EPG: быстрый кэш не содержит каналов текущего плейлиста; повторный разбор XMLTV")
-                            parseEpgCache(cacheFile, playlistEpgIds, playlistEpgNames, parsedCache)
-                        } else cached
-                    } catch (_: Exception) {
+                        // Имя файла индекса содержит SHA-256 полного набора ID/названий
+                        // плейлиста и версии парсера. Поэтому дополнительный полный проход
+                        // по сотням тысяч передач для проверки пересечения каналов не нужен.
+                        readParsedEpgCache(parsedCache).also {
+                            logEvent("EPG CACHE READ: valid=true; records=${it.size}; bytes=${parsedCache.length()}; elapsedMs=${System.currentTimeMillis() - readStartedAt}")
+                        }
+                    } catch (cacheError: Exception) {
+                        logEvent("EPG CACHE READ: invalid=${cacheError.javaClass.simpleName}:${cacheError.message}; elapsedMs=${System.currentTimeMillis() - readStartedAt}; rebuild=true")
                         parseEpgCache(cacheFile, playlistEpgIds, playlistEpgNames, parsedCache)
                     }
-                    val cachedById = cachedProgrammes.groupBy { normalizeEpgId(it.channelId) }
-                    val cachedByName = cachedProgrammes.flatMap { p ->
-                        p.channelNames.map { normalizeEpgName(it) to p }
-                    }.groupBy({ it.first }, { it.second })
+                    val indexStartedAt = System.currentTimeMillis()
+                    val (cachedById, cachedByName) = buildEpgIndexes(cachedProgrammes)
+                    logEvent("EPG CACHE INDEX: records=${cachedProgrammes.size}; idGroups=${cachedById.size}; nameGroups=${cachedByName.size}; elapsedMs=${System.currentTimeMillis() - indexStartedAt}")
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
                             epgProgrammes = cachedProgrammes
@@ -1096,12 +1094,16 @@ class MainActivity : AppCompatActivity() {
                             refreshProgrammeDetails()
                         }
                     }
-                } catch (_: Exception) {
+                } catch (cacheError: Exception) {
+                    logEvent("EPG CACHE ERROR: ${cacheError.javaClass.simpleName}: ${cacheError.message}")
                     // Повреждённый кэш не используем; ниже попробуем скачать новый.
                 }
+            } else {
+                logEvent("EPG CACHE MISS: raw cache absent or URL changed")
             }
 
             if (!force && isFresh) {
+                logEvent("EPG CACHE HIT: свежий индекс использован; сеть и XMLTV-парсер пропущены")
                 epgRequestInProgress = false
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
@@ -1146,6 +1148,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
+                        logEvent("EPG NETWORK: HTTP 304; local XMLTV cache retained")
                         notModified = true
                         prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 9).apply()
                         runOnUiThread {
@@ -1161,6 +1164,7 @@ class MainActivity : AppCompatActivity() {
                         return@use
                     }
                     if (!response.isSuccessful) throw java.io.IOException("HTTP ${response.code}")
+                    logEvent("EPG NETWORK: HTTP ${response.code}; contentLength=${response.body?.contentLength() ?: -1L}")
                     receivedEtag = response.header("ETag")
                     receivedLastModified = response.header("Last-Modified")
                     val body = response.body ?: throw java.io.IOException("Пустой ответ EPG")
@@ -1200,6 +1204,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val parsedCache = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.parsed")
+                logEvent("EPG PARSE: started; xmlBytes=${tempFile.length()}; index=${parsedCache.name}")
                 val programmes = parseEpgCache(tempFile, playlistEpgIds, playlistEpgNames, parsedCache)
                 if (programmes.isEmpty()) throw java.io.IOException("В EPG не найдены передачи")
                 val parsedIds = programmes.map { normalizeEpgId(it.channelId) }.toSet()
@@ -1212,9 +1217,7 @@ class MainActivity : AppCompatActivity() {
                     tempFile.copyTo(cacheFile, overwrite = true)
                     tempFile.delete()
                 }
-                val byId = programmes.groupBy { normalizeEpgId(it.channelId) }
-                val byName = programmes.flatMap { p -> p.channelNames.map { normalizeEpgName(it) to p } }
-                    .groupBy({ it.first }, { it.second })
+                val (byId, byName) = buildEpgIndexes(programmes)
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
                     .putInt("epg_parser_revision", 9)
@@ -1339,7 +1342,7 @@ class MainActivity : AppCompatActivity() {
         val progressCallback: ((Long) -> Unit)? = if (reportProgress) ({ bytes ->
             if (expectedBytes > 0L) {
                 val percent = ((bytes * 100L) / expectedBytes).toInt().coerceIn(0, 99)
-                if (percent != lastPercent) {
+                if (percent != lastPercent && (percent == 0 || percent == 99 || percent / 5 != lastPercent / 5)) {
                     lastPercent = percent
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && epgLoading) {
@@ -1494,6 +1497,24 @@ class MainActivity : AppCompatActivity() {
         val current = adjusted.firstOrNull { now >= it.startMillis && now < it.endMillis } ?: return null
         val next = adjusted.firstOrNull { it.startMillis >= current.endMillis }
         return current to next
+    }
+
+
+    /** Строит индексы EPG за один проход без промежуточного flatMap/groupBy-списка. */
+    private fun buildEpgIndexes(programmes: List<EpgProgramme>): Pair<Map<String, List<EpgProgramme>>, Map<String, List<EpgProgramme>>> {
+        val byId = LinkedHashMap<String, MutableList<EpgProgramme>>()
+        val byName = LinkedHashMap<String, MutableList<EpgProgramme>>()
+        for (programme in programmes) {
+            val id = normalizeEpgId(programme.channelId)
+            if (id.isNotBlank()) byId.getOrPut(id) { ArrayList() }.add(programme)
+            for (name in programme.channelNames) {
+                val normalizedName = normalizeEpgName(name)
+                if (normalizedName.isNotBlank()) {
+                    byName.getOrPut(normalizedName) { ArrayList() }.add(programme)
+                }
+            }
+        }
+        return byId to byName
     }
 
     private fun normalizeEpgId(value: String): String = value.trim().lowercase(Locale.ROOT)
