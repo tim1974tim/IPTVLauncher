@@ -1078,8 +1078,19 @@ class MainActivity : AppCompatActivity() {
                         logEvent("EPG CACHE READ: invalid=${cacheError.javaClass.simpleName}:${cacheError.message}; elapsedMs=${System.currentTimeMillis() - readStartedAt}; rebuild=true")
                         parseEpgCache(cacheFile, playlistEpgIds, playlistEpgNames, parsedCache)
                     }
+                    val indexFile = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.idx")
                     val indexStartedAt = System.currentTimeMillis()
-                    val (cachedById, cachedByName) = buildEpgIndexes(cachedProgrammes)
+                    val (cachedById, cachedByName) = try {
+                        readEpgIndexCache(indexFile, parsedCache, cachedProgrammes).also {
+                            logEvent("EPG INDEX CACHE HIT: idGroups=${it.first.size}; nameGroups=${it.second.size}; bytes=${indexFile.length()}")
+                        }
+                    } catch (indexError: Exception) {
+                        logEvent("EPG INDEX CACHE MISS: ${indexError.javaClass.simpleName}:${indexError.message}; rebuilding=true")
+                        buildEpgIndexes(cachedProgrammes).also { indexes ->
+                            runCatching { writeEpgIndexCache(indexFile, parsedCache, cachedProgrammes, indexes.first, indexes.second) }
+                                .onFailure { logEvent("EPG INDEX CACHE WRITE ERROR: ${it.javaClass.simpleName}:${it.message}") }
+                        }
+                    }
                     logEvent("EPG CACHE INDEX: records=${cachedProgrammes.size}; idGroups=${cachedById.size}; nameGroups=${cachedByName.size}; elapsedMs=${System.currentTimeMillis() - indexStartedAt}")
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
@@ -1217,6 +1228,9 @@ class MainActivity : AppCompatActivity() {
                     tempFile.delete()
                 }
                 val (byId, byName) = buildEpgIndexes(programmes)
+                val indexFile = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.idx")
+                runCatching { writeEpgIndexCache(indexFile, parsedCache, programmes, byId, byName) }
+                    .onFailure { logEvent("EPG INDEX CACHE WRITE ERROR: ${it.javaClass.simpleName}:${it.message}") }
                 prefs.edit().putString("epg_cached_url", url)
                     .putLong("epg_updated_at", System.currentTimeMillis())
                     .putInt("epg_parser_revision", 9)
@@ -1263,7 +1277,7 @@ class MainActivity : AppCompatActivity() {
     /** Читает компактный бинарный кэш разобранного XMLTV без повторного XML-парсинга. */
     private fun readParsedEpgCache(file: java.io.File): List<EpgProgramme> {
         if (!file.exists() || file.length() < 12L) throw java.io.IOException("Нет быстрого кэша EPG")
-        java.io.DataInputStream(java.io.BufferedInputStream(file.inputStream())).use { input ->
+        java.io.DataInputStream(java.io.BufferedInputStream(file.inputStream(), 64 * 1024)).use { input ->
             if (input.readInt() != 0x45504743 || input.readInt() != 3) {
                 throw java.io.IOException("Неизвестный формат кэша EPG")
             }
@@ -1503,11 +1517,15 @@ class MainActivity : AppCompatActivity() {
     private fun buildEpgIndexes(programmes: List<EpgProgramme>): Pair<Map<String, List<EpgProgramme>>, Map<String, List<EpgProgramme>>> {
         val byId = LinkedHashMap<String, MutableList<EpgProgramme>>()
         val byName = LinkedHashMap<String, MutableList<EpgProgramme>>()
+        // В XMLTV одно и то же имя канала повторяется в каждой передаче.
+        // Нормализуем каждое уникальное исходное значение только один раз.
+        val normalizedIds = HashMap<String, String>()
+        val normalizedNames = HashMap<String, String>()
         for (programme in programmes) {
-            val id = normalizeEpgId(programme.channelId)
+            val id = normalizedIds.getOrPut(programme.channelId) { normalizeEpgId(programme.channelId) }
             if (id.isNotBlank()) byId.getOrPut(id) { ArrayList() }.add(programme)
             for (name in programme.channelNames) {
-                val normalizedName = normalizeEpgName(name)
+                val normalizedName = normalizedNames.getOrPut(name) { normalizeEpgName(name) }
                 if (normalizedName.isNotBlank()) {
                     byName.getOrPut(normalizedName) { ArrayList() }.add(programme)
                 }
@@ -1516,10 +1534,102 @@ class MainActivity : AppCompatActivity() {
         return byId to byName
     }
 
+    /** Сохраняет готовые группы ID/названий как ссылки на позиции записей в .parsed-файле. */
+    private fun writeEpgIndexCache(
+        file: java.io.File,
+        parsedCacheFile: java.io.File,
+        programmes: List<EpgProgramme>,
+        byId: Map<String, List<EpgProgramme>>,
+        byName: Map<String, List<EpgProgramme>>
+    ) {
+        val temp = java.io.File(file.parentFile, file.name + ".tmp")
+        val positions = java.util.IdentityHashMap<EpgProgramme, Int>(programmes.size)
+        programmes.forEachIndexed { index, programme -> positions[programme] = index }
+        try {
+            java.io.DataOutputStream(java.io.BufferedOutputStream(temp.outputStream())).use { output ->
+                output.writeInt(0x45504749) // EPGI
+                output.writeInt(2)
+                output.writeInt(programmes.size)
+                // Быстрая проверка, что индекс относится именно к текущему .parsed.
+                // Имя файла зависит от плейлиста и версии парсера, а метаданные
+                // защищают от повторного использования индекса после пересборки кэша.
+                output.writeLong(parsedCacheFile.length())
+                output.writeLong(parsedCacheFile.lastModified())
+                fun writeMap(map: Map<String, List<EpgProgramme>>) {
+                    output.writeInt(map.size)
+                    for ((key, items) in map) {
+                        writeCacheString(output, key)
+                        output.writeInt(items.size)
+                        for (item in items) {
+                            val position = positions[item] ?: throw java.io.IOException("Запись отсутствует в EPG кэше")
+                            output.writeInt(position)
+                        }
+                    }
+                }
+                writeMap(byId)
+                writeMap(byName)
+            }
+            java.io.RandomAccessFile(temp, "rw").use { it.fd.sync() }
+            if (file.exists() && !file.delete()) throw java.io.IOException("Не удалось заменить индекс EPG")
+            if (!temp.renameTo(file)) {
+                temp.copyTo(file, overwrite = true)
+                temp.delete()
+            }
+        } catch (error: Exception) {
+            temp.delete()
+            throw error
+        }
+    }
+
+    /** Загружает группы из компактного индекса без повторной нормализации и группировки передач. */
+    private fun readEpgIndexCache(
+        file: java.io.File,
+        parsedCacheFile: java.io.File,
+        programmes: List<EpgProgramme>
+    ): Pair<Map<String, List<EpgProgramme>>, Map<String, List<EpgProgramme>>> {
+        if (!file.exists() || file.length() < 32L) throw java.io.IOException("Индекс EPG отсутствует")
+        java.io.DataInputStream(java.io.BufferedInputStream(file.inputStream(), 64 * 1024)).use { input ->
+            if (input.readInt() != 0x45504749 || input.readInt() != 2) throw java.io.IOException("Неизвестный формат индекса EPG")
+            if (input.readInt() != programmes.size) throw java.io.IOException("Индекс EPG не соответствует кэшу передач")
+            if (input.readLong() != parsedCacheFile.length() || input.readLong() != parsedCacheFile.lastModified()) {
+                throw java.io.IOException("Индекс EPG относится к другой версии кэша передач")
+            }
+            var totalReferences = 0L
+            fun readMap(): Map<String, List<EpgProgramme>> {
+                val groupCount = input.readInt()
+                if (groupCount !in 0..100000) throw java.io.IOException("Некорректное число групп EPG")
+                val result = LinkedHashMap<String, List<EpgProgramme>>(groupCount)
+                repeat(groupCount) {
+                    val key = readCacheString(input)
+                    val itemCount = input.readInt()
+                    if (key.isBlank() || itemCount !in 1..1_000_000 || itemCount.toLong() * 4L > file.length()) throw java.io.IOException("Повреждена группа индекса EPG")
+                    totalReferences += itemCount.toLong()
+                    if (totalReferences > 5_000_000L) throw java.io.IOException("Слишком большой индекс EPG")
+                    val items = ArrayList<EpgProgramme>(itemCount)
+                    repeat(itemCount) {
+                        val position = input.readInt()
+                        if (position !in programmes.indices) throw java.io.IOException("Некорректная ссылка в индексе EPG")
+                        items.add(programmes[position])
+                    }
+                    if (result.put(key, items) != null) throw java.io.IOException("Повтор ключа в индексе EPG")
+                }
+                return result
+            }
+            val byId = readMap()
+            val byName = readMap()
+            if (input.read() != -1) throw java.io.IOException("Лишние данные в индексе EPG")
+            return byId to byName
+        }
+    }
+
     private fun normalizeEpgId(value: String): String = value.trim().lowercase(Locale.ROOT)
 
-    private fun normalizeEpgName(value: String): String = value.lowercase(Locale.ROOT)
-        .replace(Regex("[^\\p{L}\\p{N}]"), "")
+    /** Эквивалентно удалению символов вне Unicode L/N, но без Regex на каждый вызов. */
+    private fun normalizeEpgName(value: String): String = buildString(value.length) {
+        for (char in value.lowercase(Locale.ROOT)) {
+            if (char.isLetterOrDigit()) append(char)
+        }
+    }
 
     private fun rebuildChannelIndex() {
         val favorites = favoriteUrls()
