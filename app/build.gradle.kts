@@ -4,22 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.example.iptvlauncher"       // ← ваш namespace
+    namespace = "com.example.iptvlauncher"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.example.iptvlauncher" // ← ваш applicationId
-        minSdk = 30
-        targetSdk = 35
-        versionCode = 57                           // ← ваш versionCode
-        versionName = "1.2.25"                     // ← ваша versionName
-    }
-
-    buildTypes {
-        release {
-            isMinifyEnabled = false
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-        }
+        applicationId = "com.example.iptvlauncher"
+        minSdk = 23
+        targetSdk = 30
+        versionCode = 57
+        versionName = "1.2.25"
     }
 
     compileOptions {
@@ -35,25 +28,16 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
-    implementation(libs.material)
-    implementation(libs.androidx.constraintlayout)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
-
+    implementation(libs.media3.decoder)
     implementation(libs.media3.exoplayer)
+    implementation(libs.media3.ffmpeg.decoder)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)
-    implementation(libs.media3.ui.leanback)
-    implementation(libs.media3.common)
-    implementation(libs.media3.ffmpeg.decoder)
-
-    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.okhttp)
 
     testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.test.ext.junit)
-    androidTestImplementation(libs.androidx.test.espresso.core)
 }
 
-// Task для CI: печатает versionName, чтобы workflow мог назвать APK
 tasks.register("printVersionName") {
     doLast {
         println(android.defaultConfig.versionName)
