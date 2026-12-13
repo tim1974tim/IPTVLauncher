@@ -1,6 +1,6 @@
 # IPTV Launcher
 
-[![Build IPTV Launcher APK](https://github.com/tim1974tim/IPTVLauncher/actions/workflows/build-apk.yml/badge.svg)](https://github.com/tim1974tim/IPTVLauncher/actions/workflows/build-apk.yml)
+[![Build IPTV Launcher](https://github.com/tim1974tim/IPTVLauncher/actions/workflows/build.yml/badge.svg)](https://github.com/tim1974tim/IPTVLauncher/actions/workflows/build.yml)
 
 Android IPTV-плеер и лаунчер для ТВ-приставок. Основная целевая конфигурация — **Tanix W2 (4/32 ГБ), Android 11 / SlimBOX 11.46**; также требуется проверка на VONTAR X3. Приложение использует AndroidX Media3 ExoPlayer и управление с пульта (DPAD).
 
@@ -30,7 +30,7 @@ Android IPTV-плеер и лаунчер для ТВ-приставок. Осн
 ## Сборка через GitHub Actions
 
 1. Загрузите содержимое репозитория в корень GitHub-репозитория: `app/`, `gradle/`, `build.gradle.kts`, `settings.gradle.kts` и `.github/` должны находиться на верхнем уровне.
-2. Откройте **Actions → Build IPTV Launcher APK**.
+2. Откройте **Actions → Build IPTV Launcher**.
 3. Нажмите **Run workflow** или отправьте commit в `main` / `master`.
 4. После успешного запуска откройте workflow run и скачайте APK из **Artifacts**.
 5. Имя артефакта содержит `versionName` и `versionCode`, полученные непосредственно из Gradle.
