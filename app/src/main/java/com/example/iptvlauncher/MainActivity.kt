@@ -23,6 +23,7 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
@@ -535,9 +536,17 @@ class MainActivity : AppCompatActivity() {
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(streamDataSourceFactory))
             .build()
-        // Отдельная программная громкость плеера: нужна в том числе при HDMI AC3 passthrough,
-        // когда системные кнопки громкости приставки не меняют уровень закодированного потока.
-        player.volume = prefs.getFloat("player_volume", 1.0f).coerceIn(0.0f, 1.0f)
+        // Используем системный музыкальный поток Android, чтобы VOL+/VOL− на пульте
+        // регулировали громкость приставки так же, как в других видеоплеерах.
+        // Не перехватываем volume keys и не меняем player.volume программно:
+        // при AC3 passthrough программный множитель может не влиять на HDMI bitstream.
+        player.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            true
+        )
 
         // Расширенная диагностика аудиотракта Media3. Ничего не меняет в декодировании:
         // фиксирует создание декодера, AudioTrack, начало вывода и ошибки AudioSink.
@@ -2249,42 +2258,7 @@ class MainActivity : AppCompatActivity() {
         updatePlaybackBar()
     }
 
-    private fun adjustPlayerVolume(delta: Float) {
-        if (!::player.isInitialized) return
-        val next = (player.volume + delta).coerceIn(0.0f, 1.0f)
-        player.volume = next
-        prefs.edit().putFloat("player_volume", next).apply()
-        val percent = (next * 100f).toInt()
-        logEvent("ГРОМКОСТЬ ПЛЕЕРА: $percent%; HDMI passthrough/AudioTrack volume")
-        Toast.makeText(this, "Громкость: $percent%", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun togglePlayerMute() {
-        if (!::player.isInitialized) return
-        val current = player.volume
-        val next = if (current > 0f) 0f else prefs.getFloat("player_volume_before_mute", 0.5f).coerceIn(0.05f, 1.0f)
-        if (current > 0f) prefs.edit().putFloat("player_volume_before_mute", current).apply()
-        player.volume = next
-        prefs.edit().putFloat("player_volume", next).apply()
-        logEvent("ГРОМКОСТЬ ПЛЕЕРА: ${ (next * 100f).toInt() }%; mute=${next == 0f}")
-        Toast.makeText(this, if (next == 0f) "Звук выключен" else "Звук включён: ${(next * 100f).toInt()}%", Toast.LENGTH_SHORT).show()
-    }
-
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // Громкость регулируется внутри Media3, а не через STREAM_MUSIC приставки.
-        // Это позволяет менять уровень и при прямой передаче AC3 по HDMI.
-        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
-            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
-            event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                when (event.keyCode) {
-                    KeyEvent.KEYCODE_VOLUME_UP -> adjustPlayerVolume(0.05f)
-                    KeyEvent.KEYCODE_VOLUME_DOWN -> adjustPlayerVolume(-0.05f)
-                    KeyEvent.KEYCODE_VOLUME_MUTE -> togglePlayerMute()
-                }
-            }
-            return true
-        }
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER) {
             if (!browserVisible && channels.isNotEmpty() && optionsWrapper == null) {
                 if (event.action == KeyEvent.ACTION_DOWN) {
