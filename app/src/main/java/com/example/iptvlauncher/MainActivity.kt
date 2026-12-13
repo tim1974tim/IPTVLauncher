@@ -433,23 +433,26 @@ class MainActivity : AppCompatActivity() {
         // instead of sending encoded 5.1 bitstreams through passthrough. The default capability
         // layout is stereo, so multichannel decoder output is requested as 2-channel audio.
         val renderersFactory = object : DefaultRenderersFactory(this) {
+            init {
+                // Сначала пробуем FFmpeg-декодер AC3/EAC3, а не HDMI passthrough.
+                // Это переводит звук в PCM, которым управляет системная громкость Android.
+                setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            }
+
             @Suppress("DEPRECATION")
             override fun buildAudioSink(
                 context: android.content.Context,
                 enableFloatOutput: Boolean,
                 enableAudioOutputPlaybackParams: Boolean
             ): AudioSink {
-                // Используем реальные возможности текущего HDMI/аудиомаршрута Android.
-                // Если прошивка и подключённый телевизор/ресивер объявляют AC3 passthrough,
-                // Media3 сможет передать AC3 напрямую, минуя проблемный OMX.amlogic AC3 decoder,
-                // который на Vontar X3 в диагностике выдавал полностью нулевой PCM.
-                val audioCapabilities = AudioCapabilities.getCapabilities(context)
+                // Намеренно НЕ используем HDMI passthrough: на Vontar X3 он создавал
+                // AudioTrack encoding=5 (AC3 bitstream), не подчинявшийся STREAM_MUSIC.
+                // Default PCM capabilities заставляют Media3 декодировать AC3 в PCM.
+                // Для AC3/EAC3 первым предлагается FFmpeg extension renderer.
+                val audioCapabilities = AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES
                 logEvent(
-                    "Аудиовывод: системные возможности маршрута; " +
-                        "AC3=${audioCapabilities.supportsEncoding(C.ENCODING_AC3)}; " +
-                        "EAC3=${audioCapabilities.supportsEncoding(C.ENCODING_E_AC3)}; " +
-                        "DTS=${audioCapabilities.supportsEncoding(C.ENCODING_DTS)}; " +
-                        "проверка PCM/bitstream по HDMI"
+                    "Аудиовывод: PCM-only; HDMI passthrough отключён; " +
+                        "FFmpeg extension renderer preferred"
                 )
                 return DefaultAudioSink.Builder()
                     .setAudioCapabilities(audioCapabilities)

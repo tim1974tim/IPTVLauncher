@@ -84,3 +84,8 @@
 ## Версия 1.2.18 — проверка AC3 без замедления видео
 
 Добавлен отдельный режим декодирования: программные декодеры имеют приоритет только для аудиодорожек, а видео продолжает использовать аппаратный декодер в первую очередь. Это позволяет проверить, связан ли отсутствующий звук AC3 с аппаратным аудиодекодером Amlogic, не переводя видеопоток на программное декодирование. Сборка APK в этой среде не выполнялась.
+
+
+## AC3 volume control (1.2.25)
+
+AC3/EAC3 playback prefers the Media3 FFmpeg software audio renderer and disables HDMI encoded-audio passthrough in the audio sink. The intended output is decoded PCM, so Android `STREAM_MUSIC` volume can control it. The FFmpeg decoder artifact used here is `org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1`, which is published under GPL-3.0; review the license obligations before redistributing builds.
