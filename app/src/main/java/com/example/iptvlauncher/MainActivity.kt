@@ -212,6 +212,33 @@ class MainActivity : AppCompatActivity() {
     private var isChannelBuffering = false
     private var endedDialogShown = false
     private var endedRetryCount = 0
+    // Автовосстановление потока: сетевые сбои и зависшая буферизация.
+    private var recoveryCount = 0
+    private var bufferingStartedAt = 0L
+    private val bufferingWatchdogRunnable = Runnable {
+        if (isFinishing || channels.isEmpty() || !::player.isInitialized) return@Runnable
+        if (player.playbackState == androidx.media3.common.Player.STATE_BUFFERING && player.playWhenReady) {
+            if (recoveryCount < 3) {
+                recoveryCount++
+                logEvent("WATCHDOG: буферизация дольше 25 с; перезапуск потока, попытка $recoveryCount/3")
+                restartCurrentStream("watchdog")
+            } else {
+                logEvent("WATCHDOG: попытки автоперезапуска исчерпаны; канал=${channels.getOrNull(selectedChannel)?.name}")
+                Toast.makeText(this, "Поток не отвечает. Перезагрузите канал", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun restartCurrentStream(reason: String) {
+        val index = selectedChannel
+        if (isFinishing || index !in channels.indices) return
+        logEvent("ПЕРЕЗАПУСК ПОТОКА ($reason); канал=${channels[index].name}")
+        player.stop()
+        player.clearMediaItems()
+        player.setMediaItem(MediaItem.fromUri(channels[index].url))
+        player.prepare()
+        player.playWhenReady = true
+    }
     private var endedRetryChannelIndex = -1
     private var epgProgress = 0
     private var epgProgressText = ""
@@ -430,8 +457,8 @@ class MainActivity : AppCompatActivity() {
         window.decorView.systemUiVisibility = 5894 or 1024 or 512
         // Увеличенные сетевые таймауты для IPTV-потоков, включая HLS.
         val streamDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(45_000)
-            .setReadTimeoutMs(120_000)
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(true)
         // Режим выбирается пользователем в меню декодера.
         // 0 auto; 1 hardware preferred; 2 hardware only; 3 software preferred;
@@ -745,8 +772,21 @@ class MainActivity : AppCompatActivity() {
                     else -> playbackState.toString()
                 }
                 logEvent("Состояние плеера: $stateName; канал: ${channels.getOrNull(selectedChannel)?.name ?: "не выбран"}")
+                if (playbackState == androidx.media3.common.Player.STATE_BUFFERING) {
+                    if (bufferingStartedAt == 0L) bufferingStartedAt = android.os.SystemClock.elapsedRealtime()
+                    statusHandler.removeCallbacks(bufferingWatchdogRunnable)
+                    statusHandler.postDelayed(bufferingWatchdogRunnable, 25_000L)
+                } else {
+                    statusHandler.removeCallbacks(bufferingWatchdogRunnable)
+                    if (bufferingStartedAt != 0L) {
+                        val bufferingMs = android.os.SystemClock.elapsedRealtime() - bufferingStartedAt
+                        bufferingStartedAt = 0L
+                        if (bufferingMs >= 1500L) logEvent("БУФЕРИЗАЦИЯ ЗАВЕРШЕНА: ${bufferingMs} мс; новое состояние=$stateName")
+                    }
+                }
                 if (playbackState == androidx.media3.common.Player.STATE_READY) {
                     endedRetryCount = 0
+                    recoveryCount = 0
                     endedRetryChannelIndex = selectedChannel
                 }
                 if (playbackState == androidx.media3.common.Player.STATE_ENDED && !endedDialogShown && channels.isNotEmpty()) {
@@ -769,9 +809,34 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 logEvent("ОШИБКА ExoPlayer: ${error.errorCodeName}; ${error.message ?: "без описания"}; cause=${error.cause?.javaClass?.simpleName}: ${error.cause?.message}")
+                // Код ответа сервера помогает отличить проблему провайдера/плейлиста от проблемы плеера.
+                val httpCode = generateSequence<Throwable>(error) { it.cause }
+                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.responseCode
+                if (httpCode != null) logEvent("ОШИБКА ExoPlayer: HTTP-код ответа сервера=$httpCode")
                 isChannelBuffering = false
+                val transient = when (error.errorCode) {
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_TIMEOUT,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> true
+                    else -> httpCode != null && (httpCode >= 500 || httpCode == 408 || httpCode == 429 || httpCode == 404)
+                }
+                val willRetry = transient && recoveryCount < 3 && channels.indices.contains(selectedChannel)
+                if (willRetry) {
+                    recoveryCount++
+                    val attempt = recoveryCount
+                    val index = selectedChannel
+                    logEvent("Автовосстановление после ошибки: попытка $attempt/3; канал=${channels[index].name}")
+                    statusHandler.postDelayed({
+                        if (!isFinishing && selectedChannel == index) restartCurrentStream("ошибка ${error.errorCodeName}")
+                    }, 1500L * attempt)
+                } else if (transient) {
+                    logEvent("Автовосстановление: попытки исчерпаны; канал=${channels.getOrNull(selectedChannel)?.name}")
+                }
                 runOnUiThread {
-                    toast("Ошибка воспроизведения: ${error.errorCodeName}")
+                    if (!willRetry) toast("Ошибка воспроизведения: ${error.errorCodeName}")
                     if (::playbackBar.isInitialized && !browserVisible) {
                         updatePlaybackBar()
                         statusHandler.removeCallbacks(hideStatusRunnable)
@@ -1341,6 +1406,8 @@ class MainActivity : AppCompatActivity() {
         if (index !in channels.indices) return
         endedDialogShown = false
         endedRetryCount = 0
+        recoveryCount = 0
+        statusHandler.removeCallbacks(bufferingWatchdogRunnable)
         endedRetryChannelIndex = index
         logEvent("Запрос воспроизведения канала: ${channels[index].name}")
         selectedChannel = index
@@ -3807,6 +3874,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         statusHandler.removeCallbacks(hideStatusRunnable)
         statusHandler.removeCallbacks(longOkRunnable)
+        statusHandler.removeCallbacks(bufferingWatchdogRunnable)
         logEvent("Завершение приложения")
         if (::player.isInitialized) player.release()
         super.onDestroy()
