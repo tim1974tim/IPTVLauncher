@@ -781,7 +781,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
         root = FrameLayout(this).apply { setBackgroundColor(0xFF090B10.toInt()) }
-        logEvent("Запуск приложения; устройство=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}; Android ${android.os.Build.VERSION.RELEASE}; движок=ExoPlayer/Media3; режим декодера=$decoderMode")
+        logEvent("Запуск приложения; устройство=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}; Android ${android.os.Build.VERSION.RELEASE}; движок=ExoPlayer/Media3; режим декодера=$decoderMode; версия=${runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()}")
         logAudioRouteSnapshot("app_start")
         playerView = PlayerView(this).apply {
             player = this@MainActivity.player
@@ -1523,6 +1523,8 @@ class MainActivity : AppCompatActivity() {
         updatePlaybackBar()
 
         thread(name = "epg-cache-check") {
+            // Фоновый приоритет: чтение/разбор EPG не должно отнимать CPU у декодера и интерфейса.
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
             val cacheFile = java.io.File(filesDir, "epg_cache.xmltv")
             val cachedUrl = prefs.getString("epg_cached_url", null)
             val cacheExists = cacheFile.exists() && cacheFile.length() > 0L && cachedUrl == url
@@ -1762,8 +1764,12 @@ class MainActivity : AppCompatActivity() {
             val count = input.readInt()
             if (count !in 1..250000) throw java.io.IOException("Некорректный кэш EPG")
             val result = ArrayList<EpgProgramme>(count)
+            // Идентификаторы каналов и списки названий повторяются в каждой передаче:
+            // храним одну копию, чтобы не раздувать память и не нагружать сборщик мусора.
+            val stringPool = HashMap<String, String>()
+            val namesPool = HashMap<List<String>, List<String>>()
             repeat(count) {
-                val channelId = readCacheString(input)
+                val channelId = readCacheString(input).let { stringPool.getOrPut(it) { it } }
                 val title = readCacheString(input)
                 val description = readCacheString(input)
                 val start = input.readLong()
@@ -1771,9 +1777,9 @@ class MainActivity : AppCompatActivity() {
                 val namesCount = input.readInt()
                 if (namesCount !in 0..100) throw java.io.IOException("Некорректные названия каналов EPG")
                 val names = ArrayList<String>(namesCount)
-                repeat(namesCount) { names.add(readCacheString(input)) }
+                repeat(namesCount) { names.add(readCacheString(input).let { name -> stringPool.getOrPut(name) { name } }) }
                 if (channelId.isNotBlank() && title.isNotBlank() && start > 0L && end > start) {
-                    result.add(EpgProgramme(channelId, names, title, description, start, end))
+                    result.add(EpgProgramme(channelId, namesPool.getOrPut(names) { names }, title, description, start, end))
                 }
             }
             if (result.isEmpty()) throw java.io.IOException("Пустой кэш EPG")
@@ -2327,6 +2333,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            // Сколько нажатие ждало в очереди главного потока до обработки.
+            val keyLagMs = android.os.SystemClock.uptimeMillis() - event.eventTime
+            if (keyLagMs >= 200L) {
+                logEvent("ЗАДЕРЖКА КЛАВИШИ: ${KeyEvent.keyCodeToString(event.keyCode)}; ожидание=${keyLagMs} мс; браузер=${browserVisible}; EPG загружается=${epgLoading}")
+            }
+        }
         // На некоторых прошивках Android TV возврата volume key в super недостаточно.
         // Напрямую изменяем системную громкость STREAM_MUSIC, как это делают видеоплееры,
         // и показываем штатный индикатор громкости Android.
