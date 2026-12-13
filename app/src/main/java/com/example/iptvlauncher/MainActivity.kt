@@ -1978,16 +1978,34 @@ class MainActivity : AppCompatActivity() {
             ?.let { epgById[normalizeEpgId(it)].orEmpty() }
             .orEmpty()
         val nameCandidates = epgByName[normalizeEpgName(channel.name)].orEmpty()
-        val candidates = (idCandidates + nameCandidates).distinctBy {
-            "${it.channelId}|${it.startMillis}|${it.endMillis}|${it.title}"
+        // Без копий и сортировки всех передач: выбираем текущую и следующую одним проходом.
+        // Порядок выбора при равных началах совпадает с прежним (сначала tvg-id, затем имя).
+        var current: EpgProgramme? = null
+        var currentStart = 0L
+        var currentEnd = 0L
+        for (list in arrayOf(idCandidates, nameCandidates)) {
+            for (item in list) {
+                val start = item.startMillis + shift
+                val end = item.endMillis + shift
+                if (now >= start && now < end && (current == null || start < currentStart)) {
+                    current = item; currentStart = start; currentEnd = end
+                }
+            }
         }
-        // Смещение применяется только при отображении/поиске, исходный XMLTV-кэш не меняется.
-        val adjusted = candidates.map { item ->
-            item.copy(startMillis = item.startMillis + shift, endMillis = item.endMillis + shift)
-        }.sortedBy { it.startMillis }
-        val current = adjusted.firstOrNull { now >= it.startMillis && now < it.endMillis } ?: return null
-        val next = adjusted.firstOrNull { it.startMillis >= current.endMillis }
-        return current to next
+        val found = current ?: return null
+        var next: EpgProgramme? = null
+        var nextStart = 0L
+        var nextEnd = 0L
+        for (list in arrayOf(idCandidates, nameCandidates)) {
+            for (item in list) {
+                val start = item.startMillis + shift
+                if (start >= currentEnd && (next == null || start < nextStart)) {
+                    next = item; nextStart = start; nextEnd = item.endMillis + shift
+                }
+            }
+        }
+        return found.copy(startMillis = currentStart, endMillis = currentEnd) to
+            next?.copy(startMillis = nextStart, endMillis = nextEnd)
     }
 
 
@@ -2176,50 +2194,84 @@ class MainActivity : AppCompatActivity() {
         refreshProgrammeDetails()
     }
 
+    // Строки текущего списка каналов: при движении вверх/вниз перекрашиваем только две строки,
+    // а не пересоздаём весь список (на слабых приставках это задерживало кнопку «назад»).
+    private val channelRows = HashMap<Int, Button>()
+
+    private fun styleChannelRow(row: Button, index: Int) {
+        val isSelected = index == selectedChannel
+        row.text = (if (isSelected) "▶  " else "   ") + channels[index].name
+        row.apply {
+            isAllCaps = false
+            textSize = 17f
+            minHeight = dp(62)
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            if (isSelected) {
+                setTextColor(0xFFFFFFFF.toInt())
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                backgroundTintList = null
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(uiPanelColor(currentPalette()[0]))
+                    setCornerRadius(dp(9).toFloat())
+                    setStroke(dp(3), currentPalette()[1])
+                }
+                elevation = dp(4).toFloat()
+            } else {
+                setTextColor(0xFFE0E7F0.toInt())
+                setTypeface(typeface, android.graphics.Typeface.NORMAL)
+                // Возвращаем штатный фон кнопки, сохранённый при создании строки.
+                (tag as? android.graphics.drawable.Drawable)?.let { background = it }
+                setBackgroundTintList(android.content.res.ColorStateList.valueOf(uiPanelColor(currentPalette()[2])))
+                elevation = 0f
+            }
+            // Padding задаём после смены фона: setBackground может его сбросить.
+            setPadding(dp(18), dp(8), dp(14), dp(8))
+        }
+    }
+
+    private fun scrollToChannelRow(row: View) {
+        channelList.post {
+            val target = (row.top - channelScroll.height / 2 + row.height / 2).coerceAtLeast(0)
+            channelScroll.smoothScrollTo(0, target)
+        }
+    }
+
+    private fun moveChannelSelection(newIndex: Int) {
+        val oldIndex = selectedChannel
+        if (newIndex == oldIndex) return
+        val oldRow = channelRows[oldIndex]
+        val newRow = channelRows[newIndex]
+        selectedChannel = newIndex
+        if (oldRow == null || newRow == null) {
+            refreshChannels()
+        } else {
+            styleChannelRow(oldRow, oldIndex)
+            styleChannelRow(newRow, newIndex)
+            scrollToChannelRow(newRow)
+        }
+        refreshProgrammeDetails()
+    }
+
     private fun refreshChannels() {
         if (!browserVisible) return
         channelList.removeAllViews()
+        channelRows.clear()
         channelList.addView(label("${groups.getOrNull(groupIndex) ?: "КАНАЛЫ"}  •  КАНАЛЫ", 20f))
         val indices = channelIndicesByGroup[groups[groupIndex]].orEmpty()
         var selectedRow: View? = null
         indices.forEach { index ->
-            val isSelected = index == selectedChannel
-            val row = button((if (isSelected) "▶  " else "   ") + channels[index].name) {
+            val row = button("") {
                 selectedChannel = index
                 refreshChannels()
                 refreshProgrammeDetails()
-            }.apply {
-                isAllCaps = false
-                textSize = 17f
-                minHeight = dp(62)
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                setPadding(dp(18), dp(8), dp(14), dp(8))
-                if (isSelected) {
-                    setTextColor(0xFFFFFFFF.toInt())
-                    setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    backgroundTintList = null
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(uiPanelColor(currentPalette()[0]))
-                        setCornerRadius(dp(9).toFloat())
-                        setStroke(dp(3), currentPalette()[1])
-                    }
-                    elevation = dp(4).toFloat()
-                } else {
-                    setTextColor(0xFFE0E7F0.toInt())
-                    setTypeface(typeface, android.graphics.Typeface.NORMAL)
-                    setBackgroundTintList(android.content.res.ColorStateList.valueOf(uiPanelColor(currentPalette()[2])))
-                    elevation = 0f
-                }
             }
+            row.tag = row.background
+            styleChannelRow(row, index)
+            channelRows[index] = row
             channelList.addView(row)
             if (index == selectedChannel) selectedRow = row
         }
-        selectedRow?.let { row ->
-            channelList.post {
-                val target = (row.top - channelScroll.height / 2 + row.height / 2).coerceAtLeast(0)
-                channelScroll.smoothScrollTo(0, target)
-            }
-        }
+        selectedRow?.let { scrollToChannelRow(it) }
     }
 
     private fun refreshProgrammeDetails() {
@@ -2376,6 +2428,8 @@ class MainActivity : AppCompatActivity() {
             }
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE ||
                 keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+                // Автоповтор удерживаемой кнопки не должен многократно открывать/закрывать список.
+                if (channels.isNotEmpty() && event.repeatCount > 0) return true
                 if (channels.isNotEmpty()) {
                     if (browserVisible) {
                         closeBrowser()
@@ -2395,17 +2449,17 @@ class MainActivity : AppCompatActivity() {
                 return super.dispatchKeyEvent(event)
             }
             if (browserVisible) {
-                val visible = channels.indices.filter { if (groups[groupIndex] == "Избранное") channels[it].url in favoriteUrls() else channels[it].group == groups[groupIndex] }
+                val currentGroupName = groups[groupIndex]
+                val favoriteSet = if (currentGroupName == "Избранное") favoriteUrls() else emptySet<String>()
+                val visible = channels.indices.filter { if (currentGroupName == "Избранное") channels[it].url in favoriteSet else channels[it].group == currentGroupName }
                 if (visible.isNotEmpty()) {
                     val position = visible.indexOf(selectedChannel).coerceAtLeast(0)
                     when (keyCode) {
                         KeyEvent.KEYCODE_DPAD_UP -> {
-                            selectedChannel = visible[(position - 1).coerceAtLeast(0)]
-                            refreshChannels(); refreshProgrammeDetails(); return true
+                            moveChannelSelection(visible[(position - 1).coerceAtLeast(0)]); return true
                         }
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            selectedChannel = visible[(position + 1).coerceAtMost(visible.lastIndex)]
-                            refreshChannels(); refreshProgrammeDetails(); return true
+                            moveChannelSelection(visible[(position + 1).coerceAtMost(visible.lastIndex)]); return true
                         }
                         KeyEvent.KEYCODE_DPAD_LEFT -> {
                             groupIndex = (groupIndex - 1).coerceAtLeast(0)
