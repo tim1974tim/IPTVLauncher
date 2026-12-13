@@ -412,6 +412,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Явно связываем аппаратные клавиши громкости с системным музыкальным потоком.
+        setVolumeControlStream(AudioManager.STREAM_MUSIC)
         // Не давать Android TV включать системную заставку во время работы плеера.
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = 5894 or 1024 or 512
@@ -2259,6 +2261,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // На некоторых прошивках Android TV возврата volume key в super недостаточно.
+        // Напрямую изменяем системную громкость STREAM_MUSIC, как это делают видеоплееры,
+        // и показываем штатный индикатор громкости Android.
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val direction = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                    AudioManager.ADJUST_RAISE
+                } else {
+                    AudioManager.ADJUST_LOWER
+                }
+                runCatching {
+                    val audioManager = getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager
+                    val before = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    audioManager.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        direction,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    val after = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    logEvent("СИСТЕМНАЯ ГРОМКОСТЬ: $before -> $after / ${audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}")
+                }.onFailure {
+                    logEvent("ОШИБКА РЕГУЛИРОВКИ ГРОМКОСТИ: ${it.javaClass.simpleName}: ${it.message}")
+                }
+            }
+            return true
+        }
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER) {
             if (!browserVisible && channels.isNotEmpty() && optionsWrapper == null) {
                 if (event.action == KeyEvent.ACTION_DOWN) {
