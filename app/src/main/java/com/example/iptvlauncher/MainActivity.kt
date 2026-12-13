@@ -61,6 +61,7 @@ private class PcmDiagnosticsAudioProcessor(
     private var totalBuffers = 0L
     private var totalBytes = 0L
     private var totalSamples = 0L
+    private var sampledSamples = 0L
     private var nonZeroSamples = 0L
     private var peakValue = 0.0
     private var lastReportMs = 0L
@@ -72,12 +73,13 @@ private class PcmDiagnosticsAudioProcessor(
         totalBuffers = 0L
         totalBytes = 0L
         totalSamples = 0L
+        sampledSamples = 0L
         nonZeroSamples = 0L
         peakValue = 0.0
         lastReportMs = android.os.SystemClock.elapsedRealtime()
         emit(
             "PCM ДИАГНОСТИКА CONFIG: sampleRate=$configuredSampleRate; " +
-                "channels=$configuredChannels; encoding=$configuredEncoding"
+                "channels=$configuredChannels; encoding=$configuredEncoding; sampleStrideFrames=32"
         )
         return inputAudioFormat
     }
@@ -86,50 +88,59 @@ private class PcmDiagnosticsAudioProcessor(
         val byteCount = inputBuffer.remaining()
         if (byteCount == 0) return
 
+        // Диагностика не должна сканировать каждый PCM-сэмпл на слабых ТВ-приставках.
+        // Считываем все каналы каждого 32-го аудиокадра через абсолютные методы ByteBuffer:
+        // исходный буфер, его позиция и сами аудиоданные остаются неизменными.
         val scan = inputBuffer.duplicate().order(ByteOrder.nativeOrder())
-        when (configuredEncoding) {
-            C.ENCODING_PCM_16BIT -> {
-                while (scan.remaining() >= 2) {
-                    val value = scan.short.toInt()
-                    totalSamples++
-                    val magnitude = abs(value).toDouble() / 32768.0
-                    if (value != 0) nonZeroSamples++
-                    if (magnitude > peakValue) peakValue = magnitude
-                }
-            }
-            C.ENCODING_PCM_FLOAT -> {
-                while (scan.remaining() >= 4) {
-                    val value = scan.float.toDouble()
-                    totalSamples++
-                    val magnitude = abs(value)
+        val startPosition = inputBuffer.position()
+        val sampleSize = when (configuredEncoding) {
+            C.ENCODING_PCM_16BIT -> 2
+            C.ENCODING_PCM_FLOAT -> 4
+            C.ENCODING_PCM_8BIT -> 1
+            else -> 0
+        }
+        if (sampleSize > 0) {
+            val samplesInBuffer = byteCount / sampleSize
+            val channels = configuredChannels.coerceIn(1, 32)
+            val frameStrideSamples = 32 * channels
+            var frameStart = 0
+            while (frameStart < samplesInBuffer) {
+                // Проверяем все каналы выбранного кадра, а не только один канал стереопары.
+                for (channel in 0 until channels) {
+                    val sampleIndex = frameStart + channel
+                    if (sampleIndex >= samplesInBuffer) break
+                    val offset = startPosition + sampleIndex * sampleSize
+                    val magnitude = when (configuredEncoding) {
+                        C.ENCODING_PCM_16BIT -> {
+                            val value = scan.getShort(offset).toInt()
+                            abs(value.toDouble()) / 32768.0
+                        }
+                        C.ENCODING_PCM_FLOAT -> abs(scan.getFloat(offset).toDouble())
+                        C.ENCODING_PCM_8BIT -> {
+                            val value = (scan.get(offset).toInt() and 0xFF) - 128
+                            abs(value.toDouble()) / 128.0
+                        }
+                        else -> 0.0
+                    }
+                    sampledSamples++
                     if (magnitude > 0.000001) nonZeroSamples++
                     if (magnitude > peakValue) peakValue = magnitude
                 }
+                frameStart += frameStrideSamples
             }
-            C.ENCODING_PCM_8BIT -> {
-                while (scan.hasRemaining()) {
-                    val value = (scan.get().toInt() and 0xFF) - 128
-                    totalSamples++
-                    val magnitude = abs(value).toDouble() / 128.0
-                    if (value != 0) nonZeroSamples++
-                    if (magnitude > peakValue) peakValue = magnitude
-                }
-            }
-            else -> {
-                // Для редких PCM-форматов сохраняем общие счётчики байтов;
-                // содержимое и позицию исходного буфера не меняем.
-            }
+            totalSamples += samplesInBuffer.toLong()
         }
+
         totalBuffers++
         totalBytes += byteCount
 
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastReportMs >= 2_000L) {
-            val percent = if (totalSamples > 0) nonZeroSamples * 100.0 / totalSamples else -1.0
+            val percent = if (sampledSamples > 0) nonZeroSamples * 100.0 / sampledSamples else -1.0
             emit(
                 "PCM ДИАГНОСТИКА DATA: encoding=$configuredEncoding; sampleRate=$configuredSampleRate; " +
                     "channels=$configuredChannels; buffers=$totalBuffers; bytes=$totalBytes; " +
-                    "samples=$totalSamples; nonZero=$nonZeroSamples; " +
+                    "samples=$totalSamples; sampled=$sampledSamples; sampleStrideFrames=32; nonZero=$nonZeroSamples; " +
                     "nonZeroPercent=${if (percent >= 0) String.format(Locale.US, "%.2f", percent) else "n/a"}; " +
                     "peak=${String.format(Locale.US, "%.6f", peakValue)}"
             )

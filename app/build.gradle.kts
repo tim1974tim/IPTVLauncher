@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.iptvlauncher"
         minSdk = 23
         targetSdk = 30
-        versionCode = 57
-        versionName = "1.2.25"
+        versionCode = 58
+        versionName = "1.2.26"
     }
 
     compileOptions {
@@ -28,18 +28,25 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
+
     implementation(libs.media3.decoder)
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.ffmpeg.decoder)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)
-    implementation(libs.okhttp)
 
-    testImplementation(libs.junit)
+    implementation(libs.okhttp)
 }
 
+// CI reads version metadata from the Android Gradle model instead of parsing this file.
 tasks.register("printVersionName") {
     doLast {
-        println(android.defaultConfig.versionName)
+        println(android.defaultConfig.versionName ?: error("versionName is not configured"))
+    }
+}
+
+tasks.register("printVersionCode") {
+    doLast {
+        println(android.defaultConfig.versionCode)
     }
 }
