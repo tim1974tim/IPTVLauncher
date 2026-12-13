@@ -4,56 +4,89 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+    tags: [ "v*" ]
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Verify launcher icon sources and version
-        run: |
-          set -euxo pipefail
-          test -s app/src/main/res/mipmap-mdpi/ic_launcher.png
-          test -s app/src/main/res/mipmap-hdpi/ic_launcher.png
-          test -s app/src/main/res/mipmap-xhdpi/ic_launcher.png
-          test -s app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-          test -s app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-          sha256sum app/src/main/res/mipmap-*/ic_launcher.png
-          grep -q 'versionCode = 57' app/build.gradle.kts
-
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Set up Gradle
+      - name: Set up Gradle with cache
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
-          cache-disabled: true
+          gradle-version: "8.11.1"
 
-      - name: Verify Gradle version
+      - name: Verify toolchain and launcher icons
+        shell: bash
         run: |
-          gradle --version
-          gradle --version | grep -q 'Gradle 8.11.1'
+          set -euo pipefail
+          gradle --version | grep -q "Gradle 8.11.1"
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            test -s "app/src/main/res/mipmap-${density}/ic_launcher.png"
+          done
+          sha256sum app/src/main/res/mipmap-*/ic_launcher.png
 
-      - name: Build debug APK
-        run: gradle --no-daemon clean :app:assembleDebug
+      - name: Run unit tests and build debug APK
+        run: gradle clean :app:testDebugUnitTest :app:assembleDebug
 
-      - name: Name APK with version
+      - name: Run Android lint
+        id: lint
+        continue-on-error: true
+        run: gradle :app:lintDebug
+
+      - name: Check APK and read version from Gradle
+        id: apk
+        shell: bash
         run: |
-          VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
-          test -n "$VERSION"
-          cp app/build/outputs/apk/debug/app-debug.apk "IPTVLauncher-v${VERSION}.apk"
-          echo "APK_NAME=IPTVLauncher-v${VERSION}.apk" >> "$GITHUB_ENV"
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+
+          SIZE=$(stat -c%s "$APK")
+          echo "APK size: ${SIZE} bytes ($(( SIZE / 1024 / 1024 )) MiB)"
+          if (( SIZE > 104857600 )); then
+            echo "::error::APK exceeds the 100 MiB safety limit"
+            exit 1
+          fi
+
+          VERSION="$(gradle -q :app:printVersionName | tail -n 1)"
+          VERSION_CODE="$(gradle -q :app:printVersionCode | tail -n 1)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION_CODE" =~ ^[0-9]+$ ]]
+
+          APK_NAME="IPTVLauncher-v${VERSION}-code${VERSION_CODE}.apk"
+          cp "$APK" "$APK_NAME"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IPTVLauncher-${{ env.APK_NAME }}
-          path: ${{ env.APK_NAME }}
+          name: IPTVLauncher-v${{ steps.apk.outputs.version }}-code${{ steps.apk.outputs.version_code }}
+          path: ${{ steps.apk.outputs.apk_name }}
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub Release for version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: IPTV Launcher ${{ steps.apk.outputs.version }}
+          files: ${{ steps.apk.outputs.apk_name }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
