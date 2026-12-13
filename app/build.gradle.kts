@@ -1,8 +1,27 @@
 plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
 }
+
 android {
+    namespace = "com.example.iptvlauncher"       // ← ваш namespace
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.example.iptvlauncher" // ← ваш applicationId
+        minSdk = 30
+        targetSdk = 35
+        versionCode = 57                           // ← ваш versionCode
+        versionName = "1.2.25"                     // ← ваша versionName
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -11,25 +30,32 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-
-    namespace = "com.example.iptvlauncher"
-    compileSdk = 35
-    defaultConfig {
-        applicationId = "com.example.iptvlauncher"
-        minSdk = 23
-        targetSdk = 30
-        versionCode = 57
-        versionName = "1.2.25"
-    }
 }
+
 dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.media3:media3-decoder:1.5.0")
-    implementation("androidx.media3:media3-exoplayer:1.5.0")
-    // FFmpeg AC3/EAC3 software decoder; built for Media3 1.5.0.
-    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.5.0")
-    implementation("androidx.media3:media3-ui:1.5.0")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.appcompat)
+    implementation(libs.material)
+    implementation(libs.androidx.constraintlayout)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.exoplayer.hls)
+    implementation(libs.media3.ui)
+    implementation(libs.media3.ui.leanback)
+    implementation(libs.media3.common)
+    implementation(libs.media3.ffmpeg.decoder)
+
+    implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.espresso.core)
+}
+
+// Task для CI: печатает versionName, чтобы workflow мог назвать APK
+tasks.register("printVersionName") {
+    doLast {
+        println(android.defaultConfig.versionName)
+    }
 }
