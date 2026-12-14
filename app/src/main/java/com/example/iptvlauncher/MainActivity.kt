@@ -209,6 +209,7 @@ class MainActivity : AppCompatActivity() {
     private var epgLoading = false
     @Volatile private var epgRequestInProgress = false
     @Volatile private var epgReloadPending = false
+    @Volatile private var epgBatchInProgress = false
     private var isChannelBuffering = false
     private var endedDialogShown = false
     private var endedRetryCount = 0
@@ -1181,7 +1182,7 @@ class MainActivity : AppCompatActivity() {
         val loadButton = button("Далее — настройки плейлиста", focusable = true) {
             val url = urlInput.text.toString().trim()
             val epgUrl = epgInput.text.toString().trim()
-            prefs.edit().putString("epg_url", epgUrl).apply()
+            prefs.edit().putString("epg_url", epgUrl).putString("playlist_1_epg", epgUrl).apply()
             if (url.isNotEmpty()) {
                 prefs.edit().putString("playlist_url", url).remove("playlist_uri").apply()
                 fetchPlaylist(url, -1)
@@ -1191,7 +1192,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val fileButton = button("Открыть файл M3U", focusable = true) {
-            prefs.edit().putString("epg_url", epgInput.text.toString().trim()).apply()
+            prefs.edit().putString("epg_url", epgInput.text.toString().trim()).putString("playlist_1_epg", epgInput.text.toString().trim()).apply()
             openFile.launch(arrayOf("*/*"))
         }
         setupLoadButton = loadButton
@@ -1600,9 +1601,200 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** У каждого URL XMLTV собственный исходный файл и собственные метаданные свежести. */
+    private fun epgUrlToken(url: String): String = sha256Hex(url.trim()).take(32)
+    private fun epgCacheFile(url: String): java.io.File = java.io.File(filesDir, "epg_cache_${epgUrlToken(url)}.xmltv")
+    private fun epgTempFile(url: String): java.io.File = java.io.File(filesDir, "epg_cache_${epgUrlToken(url)}.tmp")
+    private fun epgCachedUrlKey(url: String) = "epg_cached_url_${epgUrlToken(url)}"
+    private fun epgUpdatedAtKey(url: String) = "epg_updated_at_${epgUrlToken(url)}"
+    private fun epgParserRevisionKey(url: String) = "epg_parser_revision_${epgUrlToken(url)}"
+
+    /**
+     * Принудительно обновляет XMLTV всех настроенных плейлистов. После загрузки
+     * строит отдельные быстрые индексы для каналов каждого слота, не меняя активный.
+     */
+    private fun refreshAllPlaylistsEpg() {
+        if (epgBatchInProgress) {
+            toast("Общее обновление EPG уже выполняется")
+            return
+        }
+        epgBatchInProgress = true
+        epgLoading = true
+        epgProgress = 0
+        epgProgressText = "Подготовка обновления EPG всех плейлистов…"
+        statusHandler.removeCallbacks(hideStatusRunnable)
+        if (::playbackBar.isInitialized) playbackBar.visibility = View.VISIBLE
+        updatePlaybackBar()
+        toast("Запущено принудительное обновление EPG плейлистов 1–3")
+
+        thread(name = "epg-all-playlists-refresh") {
+            val results = mutableListOf<String>()
+            try {
+                // Не допускаем одновременную запись в активный XMLTV-кэш обычным загрузчиком.
+                while (epgRequestInProgress && !isFinishing && !isDestroyed) Thread.sleep(250L)
+                val configured = (1..3).mapNotNull { slot ->
+                    // Совместимость с адресом EPG, который в старых установках хранился только глобально.
+                    val saved = prefs.getString("playlist_${slot}_epg", null)?.takeIf { it.isNotBlank() }
+                    val source = (saved ?: if (slot == activePlaylistSlot) prefs.getString("epg_url", "") else "").orEmpty().trim()
+                    if (source.isBlank()) {
+                        results.add("Плейлист $slot: адрес EPG не задан — пропущен")
+                        null
+                    } else slot to source
+                }
+                if (configured.isEmpty()) throw java.io.IOException("Не настроены адреса EPG ни для одного плейлиста")
+
+                val downloadedByUrl = HashMap<String, java.io.File>()
+                val validatorsByUrl = HashMap<String, Pair<String?, String?>>()
+                fun commitDownloadedEpg(url: String, downloadedFile: java.io.File) {
+                    val cacheFile = epgCacheFile(url)
+                    if (downloadedFile.absolutePath != cacheFile.absolutePath) {
+                        if (!downloadedFile.renameTo(cacheFile)) {
+                            downloadedFile.copyTo(cacheFile, overwrite = true)
+                            downloadedFile.delete()
+                        }
+                    }
+                    val token = epgUrlToken(url)
+                    val validator = validatorsByUrl[url]
+                    val editor = prefs.edit()
+                        .putString(epgCachedUrlKey(url), url)
+                        .putLong(epgUpdatedAtKey(url), System.currentTimeMillis())
+                        .putInt(epgParserRevisionKey(url), 9)
+                        .remove("epg_http_etag_$token")
+                        .remove("epg_http_last_modified_$token")
+                    validator?.first?.let { editor.putString("epg_http_etag_$token", it) }
+                    validator?.second?.let { editor.putString("epg_http_last_modified_$token", it) }
+                    editor.apply()
+                    downloadedByUrl[url] = cacheFile
+                    logEvent("EPG FORCE CACHE COMMIT: token=$token; bytes=${cacheFile.length()}")
+                }
+                val total = configured.size
+                configured.forEachIndexed { index, (slot, url) ->
+                    try {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            epgProgress = ((index * 100) / total).coerceIn(0, 99)
+                            epgProgressText = "Принудительное обновление EPG: плейлист $slot (${index + 1}/$total)"
+                            updatePlaybackBar()
+                        }
+                    }
+                    if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+                        results.add("Плейлист $slot: некорректная ссылка EPG")
+                        return@forEachIndexed
+                    }
+
+                    val rawFile = downloadedByUrl[url] ?: run {
+                        val tempFile = epgTempFile(url)
+                        val client = OkHttpClient.Builder()
+                            .connectTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(300, java.util.concurrent.TimeUnit.SECONDS)
+                            .callTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
+                            .build()
+                        // Ручное обновление намеренно не отправляет If-None-Match/If-Modified-Since:
+                        // пользователь запросил именно принудительную загрузку, а не проверку 304.
+                        val request = Request.Builder().url(url)
+                            .header("User-Agent", "IPTVLauncher/1.0").build()
+                        var receivedEtag: String? = null
+                        var receivedModified: String? = null
+                        client.newCall(request).execute().use { response ->
+                            if (!response.isSuccessful) throw java.io.IOException("HTTP ${response.code}")
+                            receivedEtag = response.header("ETag")
+                            receivedModified = response.header("Last-Modified")
+                            val body = response.body ?: throw java.io.IOException("Пустой ответ EPG")
+                            val length = body.contentLength()
+                            var bytes = 0L
+                            body.byteStream().use { input ->
+                                tempFile.outputStream().buffered().use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val count = input.read(buffer)
+                                        if (count < 0) break
+                                        bytes += count
+                                        if (bytes > 64L * 1024L * 1024L) throw java.io.IOException("Файл EPG больше 64 МБ")
+                                        output.write(buffer, 0, count)
+                                        if (length > 0L) {
+                                            val percent = ((bytes * 100L) / length).toInt().coerceIn(0, 99)
+                                            if (bytes % (512L * 1024L) < count) runOnUiThread {
+                                                if (!isFinishing && !isDestroyed) {
+                                                    epgProgress = ((index * 100 + percent) / total).coerceIn(0, 99)
+                                                    epgProgressText = "Загрузка EPG плейлиста $slot: $percent%"
+                                                    updatePlaybackBar()
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (tempFile.length() <= 0L) throw java.io.IOException("Получен пустой XMLTV")
+                        validatorsByUrl[url] = receivedEtag to receivedModified
+                        downloadedByUrl[url] = tempFile
+                        logEvent("EPG FORCE DOWNLOAD: slot=$slot; urlToken=${epgUrlToken(url)}; bytes=${tempFile.length()}")
+                        // Пока не заменяем рабочий кэш: сначала проверяем новый XMLTV разбором.
+                        tempFile
+                    }
+
+                    // Разбираем именно каналы этого слота и записываем отдельный индекс.
+                    val slotPlaylistFile = playlistCacheFile(slot)
+                    val slotChannels = if (slotPlaylistFile.exists() && slotPlaylistFile.length() > 0L) {
+                        runCatching { M3uParser.parse(slotPlaylistFile.readText()) }.getOrDefault(emptyList())
+                    } else emptyList()
+                    if (slotChannels.isEmpty()) {
+                        commitDownloadedEpg(url, rawFile)
+                        results.add("Плейлист $slot: XMLTV загружен, список каналов пока не найден")
+                    } else {
+                        val ids = slotChannels.flatMap { channel ->
+                            listOfNotNull(channel.tvgId?.trim()?.takeIf { it.isNotEmpty() }, customEpgIdForSlot(channel, slot)?.takeIf { it.isNotEmpty() })
+                        }.toSet()
+                        val names = slotChannels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
+                        val signature = sha256Hex((ids.map { "id:$it" } + names.map { "name:$it" } + "parser:9").sorted().joinToString("|"))
+                        val parsedFile = java.io.File(filesDir, "epg_cache_${signature}.parsed")
+                        val programmes = parseEpgCache(rawFile, ids, names, parsedFile, reportProgress = false)
+                        if (programmes.isEmpty()) throw java.io.IOException("В XMLTV плейлиста $slot не найдены передачи для его каналов")
+                        val (byId, byName) = buildEpgIndexes(programmes)
+                        val indexFile = java.io.File(filesDir, "epg_cache_${signature}.idx")
+                        writeEpgIndexCache(indexFile, parsedFile, programmes, byId, byName)
+                        commitDownloadedEpg(url, rawFile)
+                        results.add("Плейлист $slot: ${programmes.size} передач")
+                        logEvent("EPG FORCE PARSE: slot=$slot; records=${programmes.size}; idGroups=${byId.size}; nameGroups=${byName.size}")
+                    }
+                    } catch (slotError: Exception) {
+                        results.add("Плейлист $slot: ошибка — ${slotError.message ?: "сбой обновления"}")
+                        logEvent("EPG FORCE SLOT ERROR: slot=$slot; ${slotError.javaClass.simpleName}:${slotError.message}")
+                    }
+                }
+                // Если ни один слот не смог проверить новый XMLTV, временный файл удаляем,
+                // а предыдущий подтверждённый кэш остаётся нетронутым.
+                downloadedByUrl.forEach { (url, file) ->
+                    if (file.absolutePath == epgTempFile(url).absolutePath) runCatching { file.delete() }
+                }
+            } catch (e: Exception) {
+                logEvent("EPG ALL PLAYLISTS ERROR: ${e.javaClass.simpleName}:${e.message}")
+                results.add("Общая ошибка: ${e.message ?: "ошибка обновления"}")
+            } finally {
+                epgBatchInProgress = false
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    epgLoading = false
+                    epgProgress = 100
+                    epgProgressText = "Обновление EPG всех плейлистов завершено"
+                    updatePlaybackBar()
+                    // Загружаем индекс активного плейлиста в интерфейс; другие два уже сохранены отдельно.
+                    loadEpgIfConfigured(force = false)
+                    val summary = results.joinToString("\n").ifBlank { "Нет результатов" }
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("Результат обновления EPG")
+                        .setMessage(summary)
+                        .setPositiveButton("ОК", null)
+                        .show()
+                }
+            }
+        }
+    }
+
     /** Загружает сохранённый EPG сразу, а сеть использует только если кэш отсутствует,
      * адрес источника изменился или истёк выбранный интервал автообновления. */
     private fun loadEpgIfConfigured(force: Boolean = false) {
+        if (epgBatchInProgress) return
         val url = prefs.getString("epg_url", "")?.trim().orEmpty()
         if (url.isBlank()) {
             epgProgrammes = emptyList()
@@ -1619,23 +1811,25 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (epgRequestInProgress) {
-            // Если пользователь изменил привязку канала во время загрузки,
-            // повторяем запрос после завершения текущего, чтобы новый ID попал в фильтр.
-            if (force) epgReloadPending = true
+            // Плейлист или набор каналов мог измениться во время запроса. После него
+            // повторно читаем EPG уже для актуального активного слота.
+            epgReloadPending = true
             return
         }
-        // Фильтруем большой XMLTV по каналам активного плейлиста. Это не даёт
-        // общему лимиту EPG обрезать данные до того, как встретятся нужные tvg-id.
-        val playlistEpgIds = channels.flatMap { channel ->
+        // Фильтруем XMLTV по полному исходному M3U активного слота, включая скрытые
+        // категории и каналы вне режима «Только избранные».
+        val epgChannels = allPlaylistChannels.ifEmpty { channels.toList() }
+        val playlistEpgIds = epgChannels.flatMap { channel ->
             listOfNotNull(channel.tvgId?.trim()?.takeIf { it.isNotEmpty() }, customEpgId(channel)?.takeIf { it.isNotEmpty() })
         }.toSet()
-        val playlistEpgNames = channels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
+        val playlistEpgNames = epgChannels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
         val parsedCacheSignature = sha256Hex(
             (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:9")
                 .sorted().joinToString("|")
         )
+        val requestSlot = activePlaylistSlot
         epgRequestInProgress = true
         epgLoading = true
         epgProgress = 0
@@ -1647,18 +1841,29 @@ class MainActivity : AppCompatActivity() {
         thread(name = "epg-cache-check") {
             // Фоновый приоритет: чтение/разбор EPG не должно отнимать CPU у декодера и интерфейса.
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
-            val cacheFile = java.io.File(filesDir, "epg_cache.xmltv")
-            val cachedUrl = prefs.getString("epg_cached_url", null)
+            val cacheFile = epgCacheFile(url)
+            val cachedUrlKey = epgCachedUrlKey(url)
+            val updatedAtKey = epgUpdatedAtKey(url)
+            val parserRevisionKey = epgParserRevisionKey(url)
+            // Однократный перенос старого общего кэша, только если он точно принадлежит этому URL.
+            val legacyCache = java.io.File(filesDir, "epg_cache.xmltv")
+            if (!cacheFile.exists() && legacyCache.exists() && prefs.getString("epg_cached_url", null) == url) {
+                runCatching { legacyCache.copyTo(cacheFile, overwrite = true) }
+                prefs.edit().putString(cachedUrlKey, url)
+                    .putLong(updatedAtKey, prefs.getLong("epg_updated_at", 0L))
+                    .putInt(parserRevisionKey, prefs.getInt("epg_parser_revision", 0)).apply()
+            }
+            val cachedUrl = prefs.getString(cachedUrlKey, null)
             val cacheExists = cacheFile.exists() && cacheFile.length() > 0L && cachedUrl == url
             val intervalHours = epgIntervalHours()
-            val lastUpdate = prefs.getLong("epg_updated_at", 0L)
+            val lastUpdate = prefs.getLong(updatedAtKey, 0L)
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt("epg_parser_revision", 0) == 9
+            val parserRevisionCurrent = prefs.getInt(parserRevisionKey, 0) == 9
             val cacheAgeMs = if (lastUpdate > 0L) (System.currentTimeMillis() - lastUpdate).coerceAtLeast(0L) else Long.MAX_VALUE
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L && cacheAgeMs < intervalMs
-            logEvent("EPG CACHE CHECK: exists=$cacheExists; bytes=${if (cacheFile.exists()) cacheFile.length() else 0L}; urlMatch=${cachedUrl == url}; parserRevision=${prefs.getInt("epg_parser_revision", 0)}; ageMs=$cacheAgeMs; intervalMs=$intervalMs; fresh=$isFresh; force=$force; index=$parsedCacheSignature")
+            logEvent("EPG CACHE CHECK: exists=$cacheExists; bytes=${if (cacheFile.exists()) cacheFile.length() else 0L}; urlMatch=${cachedUrl == url}; parserRevision=${prefs.getInt(parserRevisionKey, 0)}; ageMs=$cacheAgeMs; intervalMs=$intervalMs; fresh=$isFresh; force=$force; index=$parsedCacheSignature")
 
             // Сначала читаем локальную копию: телепрограмма доступна даже без интернета.
             if (cacheExists) {
@@ -1695,7 +1900,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     logEvent("EPG CACHE INDEX: records=${cachedProgrammes.size}; idGroups=${cachedById.size}; nameGroups=${cachedByName.size}; elapsedMs=${System.currentTimeMillis() - indexStartedAt}")
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
+                        if (!isFinishing && !isDestroyed && activePlaylistSlot == requestSlot && prefs.getString("epg_url", "").orEmpty().trim() == url) {
                             epgProgrammes = cachedProgrammes
                             epgById = cachedById
                             epgByName = cachedByName
@@ -1718,10 +1923,14 @@ class MainActivity : AppCompatActivity() {
                 logEvent("EPG CACHE HIT: свежий индекс использован; сеть и XMLTV-парсер пропущены")
                 epgRequestInProgress = false
                 runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
+                    if (!isFinishing && !isDestroyed && activePlaylistSlot == requestSlot && prefs.getString("epg_url", "").orEmpty().trim() == url) {
                         epgLoading = false
-                                    refreshProgrammeDetails()
+                        refreshProgrammeDetails()
                     }
+                }
+                if (epgReloadPending) {
+                    epgReloadPending = false
+                    runOnUiThread { if (!isFinishing && !isDestroyed) loadEpgIfConfigured(force = false) }
                 }
                 return@thread
             }
@@ -1742,27 +1951,29 @@ class MainActivity : AppCompatActivity() {
                     .readTimeout(300, java.util.concurrent.TimeUnit.SECONDS)
                     .callTimeout(600, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
-                val tempFile = java.io.File(filesDir, "epg_cache.tmp")
-                val etagKey = "epg_http_etag_${sha256Hex(url)}"
-                val modifiedKey = "epg_http_last_modified_${sha256Hex(url)}"
-                val legacyEtagKey = "epg_http_etag_${url.hashCode()}"
-                val legacyModifiedKey = "epg_http_last_modified_${url.hashCode()}"
+                val tempFile = epgTempFile(url)
+                val etagKey = "epg_http_etag_${epgUrlToken(url)}"
+                val modifiedKey = "epg_http_last_modified_${epgUrlToken(url)}"
+                val legacyEtagKey = "epg_http_etag_${sha256Hex(url)}"
+                val legacyModifiedKey = "epg_http_last_modified_${sha256Hex(url)}"
+                val olderEtagKey = "epg_http_etag_${url.hashCode()}"
+                val olderModifiedKey = "epg_http_last_modified_${url.hashCode()}"
                 var notModified = false
                 var receivedEtag: String? = null
                 var receivedLastModified: String? = null
                 val requestBuilder = Request.Builder().url(url).header("User-Agent", "IPTVLauncher/1.0")
                 // Условный запрос: сервер может ответить 304, и тогда большой XMLTV не скачивается повторно.
                 if (cacheExists) {
-                    (prefs.getString(etagKey, null) ?: prefs.getString(legacyEtagKey, null))
+                    (prefs.getString(etagKey, null) ?: prefs.getString(legacyEtagKey, null) ?: prefs.getString(olderEtagKey, null))
                         ?.takeIf { it.isNotBlank() }?.let { requestBuilder.header("If-None-Match", it) }
-                    (prefs.getString(modifiedKey, null) ?: prefs.getString(legacyModifiedKey, null))
+                    (prefs.getString(modifiedKey, null) ?: prefs.getString(legacyModifiedKey, null) ?: prefs.getString(olderModifiedKey, null))
                         ?.takeIf { it.isNotBlank() }?.let { requestBuilder.header("If-Modified-Since", it) }
                 }
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 304 && cacheExists) {
                         logEvent("EPG NETWORK: HTTP 304; local XMLTV cache retained")
                         notModified = true
-                        prefs.edit().putLong("epg_updated_at", System.currentTimeMillis()).putInt("epg_parser_revision", 9).apply()
+                        prefs.edit().putLong(updatedAtKey, System.currentTimeMillis()).putInt(parserRevisionKey, 9).apply()
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 epgLoading = false
@@ -1833,18 +2044,19 @@ class MainActivity : AppCompatActivity() {
                 val indexFile = java.io.File(filesDir, "epg_cache_$parsedCacheSignature.idx")
                 runCatching { writeEpgIndexCache(indexFile, parsedCache, programmes, byId, byName) }
                     .onFailure { logEvent("EPG INDEX CACHE WRITE ERROR: ${it.javaClass.simpleName}:${it.message}") }
-                prefs.edit().putString("epg_cached_url", url)
-                    .putLong("epg_updated_at", System.currentTimeMillis())
-                    .putInt("epg_parser_revision", 9)
+                prefs.edit().putString(cachedUrlKey, url)
+                    .putLong(updatedAtKey, System.currentTimeMillis())
+                    .putInt(parserRevisionKey, 9)
                     .also { editor ->
                         // Удаляем старые валидаторы, если сервер больше не присылает их.
                         editor.remove(etagKey).remove(modifiedKey)
                             .remove(legacyEtagKey).remove(legacyModifiedKey)
+                            .remove(olderEtagKey).remove(olderModifiedKey)
                         receivedEtag?.let { editor.putString(etagKey, it) }
                         receivedLastModified?.let { editor.putString(modifiedKey, it) }
                     }.apply()
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (isFinishing || isDestroyed || activePlaylistSlot != requestSlot || prefs.getString("epg_url", "").orEmpty().trim() != url) return@runOnUiThread
                     epgProgrammes = programmes
                     epgById = byId
                     epgByName = byName
@@ -1857,7 +2069,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (isFinishing || isDestroyed || activePlaylistSlot != requestSlot || prefs.getString("epg_url", "").orEmpty().trim() != url) return@runOnUiThread
                     epgLoading = false
                     epgProgressText = if (cacheExists) "Не удалось обновить EPG; используется сохранённая копия" else "Ошибка загрузки телепрограммы"
                     updatePlaybackBar()
@@ -1869,7 +2081,7 @@ class MainActivity : AppCompatActivity() {
                 if (epgReloadPending) {
                     epgReloadPending = false
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed) loadEpgIfConfigured(force = true)
+                        if (!isFinishing && !isDestroyed) loadEpgIfConfigured(force = false)
                     }
                 }
             }
@@ -2076,6 +2288,10 @@ class MainActivity : AppCompatActivity() {
     private fun customEpgId(channel: TvChannel): String =
         (prefs.getString(channelEpgBindingKey(channel), null)
             ?: prefs.getString(legacyChannelEpgBindingKey(channel), ""))?.trim().orEmpty()
+
+    private fun customEpgIdForSlot(channel: TvChannel, slot: Int): String =
+        (prefs.getString("epg_channel_custom_id_${slot}_${sha256Hex(channel.url).take(24)}", null)
+            ?: prefs.getString("epg_channel_custom_id_${slot}_${channel.url.hashCode()}", ""))?.trim().orEmpty()
 
     private fun channelEpgShiftKey(channel: TvChannel): String =
         "epg_channel_shift_${activePlaylistSlot}_${sha256Hex(channel.url).take(24)}"
@@ -3487,9 +3703,8 @@ class MainActivity : AppCompatActivity() {
         settingButton("Восстановить настройки из копии") { chooseBackupToRestore() }
 
         section("ДОПОЛНИТЕЛЬНО")
-        settingButton("Обновить EPG вручную") {
-            loadEpgIfConfigured(force = true)
-            toast("Запущено ручное обновление EPG")
+        settingButton("Обновить EPG вручную (все плейлисты)") {
+            refreshAllPlaylistsEpg()
         }
         settingButton("Диагностика телепрограммы по каналам") {
             showEpgDiagnostics()
