@@ -215,10 +215,26 @@ object EpgParser {
         }
     }
 
-    private fun normalizeName(value: String): String = buildString(value.length) {
-        for (char in value.lowercase(Locale.ROOT)) {
-            if (char.isLetterOrDigit()) append(char)
+    private fun normalizeName(value: String): String {
+        val raw = buildString(value.length) {
+            for (char in value.lowercase(Locale.ROOT)) {
+                if (char.isLetterOrDigit()) append(char)
+            }
         }
+        val suffix = when {
+            raw.startsWith("твцентр") -> raw.removePrefix("твцентр")
+            raw.startsWith("твц") -> raw.removePrefix("твц")
+            else -> return raw
+        }
+        // Сохраняем номер временного сдвига, чтобы +2 и +4 не смешивались.
+        val offset = Regex("^(\\d+)").find(suffix)?.groupValues?.get(1)
+        if (offset != null) return "твц$offset"
+        // HD остаётся отдельной разновидностью; «orig» и «Москва» — служебные подписи.
+        val cleaned = suffix.removeSuffix("original").removeSuffix("orig")
+        if (cleaned.isEmpty() || cleaned == "москва" || cleaned == "moscow" ||
+            cleaned == "московский") return "твц"
+        if (cleaned.startsWith("москва") || cleaned.startsWith("moscow")) return "твц"
+        return "твц$cleaned"
     }
 
     private fun parseXmltvTime(value: String?): Long {

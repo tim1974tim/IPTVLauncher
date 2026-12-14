@@ -1658,7 +1658,7 @@ class MainActivity : AppCompatActivity() {
                     val editor = prefs.edit()
                         .putString(epgCachedUrlKey(url), url)
                         .putLong(epgUpdatedAtKey(url), System.currentTimeMillis())
-                        .putInt(epgParserRevisionKey(url), 9)
+                        .putInt(epgParserRevisionKey(url), 10)
                         .remove("epg_http_etag_$token")
                         .remove("epg_http_last_modified_$token")
                     validator?.first?.let { editor.putString("epg_http_etag_$token", it) }
@@ -1746,16 +1746,27 @@ class MainActivity : AppCompatActivity() {
                             listOfNotNull(channel.tvgId?.trim()?.takeIf { it.isNotEmpty() }, customEpgIdForSlot(channel, slot)?.takeIf { it.isNotEmpty() })
                         }.toSet()
                         val names = slotChannels.map { normalizeEpgName(it.name) }.filter { it.isNotBlank() }.toSet()
-                        val signature = sha256Hex((ids.map { "id:$it" } + names.map { "name:$it" } + "parser:9").sorted().joinToString("|"))
+                        val signature = sha256Hex((ids.map { "id:$it" } + names.map { "name:$it" } + "parser:10").sorted().joinToString("|"))
                         val parsedFile = java.io.File(filesDir, "epg_cache_${signature}.parsed")
                         val programmes = parseEpgCache(rawFile, ids, names, parsedFile, reportProgress = false)
                         if (programmes.isEmpty()) throw java.io.IOException("В XMLTV плейлиста $slot не найдены передачи для его каналов")
                         val (byId, byName) = buildEpgIndexes(programmes)
+                        val matchedChannels = slotChannels.count { channel ->
+                            val id = (customEpgIdForSlot(channel, slot).takeIf { it.isNotBlank() } ?: channel.tvgId.orEmpty())
+                            byId[normalizeEpgId(id)].orEmpty().isNotEmpty() ||
+                                byName[normalizeEpgName(channel.name)].orEmpty().isNotEmpty()
+                        }
+                        val missingChannels = slotChannels.filter { channel ->
+                            val id = (customEpgIdForSlot(channel, slot).takeIf { it.isNotBlank() } ?: channel.tvgId.orEmpty())
+                            byId[normalizeEpgId(id)].orEmpty().isEmpty() &&
+                                byName[normalizeEpgName(channel.name)].orEmpty().isEmpty()
+                        }
                         val indexFile = java.io.File(filesDir, "epg_cache_${signature}.idx")
                         writeEpgIndexCache(indexFile, parsedFile, programmes, byId, byName)
                         commitDownloadedEpg(url, rawFile)
-                        results.add("Плейлист $slot: ${programmes.size} передач")
+                        results.add("Плейлист $slot: ${programmes.size} передач; каналов с EPG ${matchedChannels}/${slotChannels.size}")
                         logEvent("EPG FORCE PARSE: slot=$slot; records=${programmes.size}; idGroups=${byId.size}; nameGroups=${byName.size}")
+                        logEvent("EPG FORCE MATCH: slot=$slot; matched=$matchedChannels/${slotChannels.size}; missing=${missingChannels.size}; examples=${missingChannels.take(12).joinToString(" | ") { ch -> "${ch.name}[${ch.tvgId.orEmpty()}]" }}")
                     }
                     } catch (slotError: Exception) {
                         results.add("Плейлист $slot: ошибка — ${slotError.message ?: "сбой обновления"}")
@@ -1826,7 +1837,7 @@ class MainActivity : AppCompatActivity() {
         // Версия парсера входит в ключ: после исправлений старый бинарный кэш
         // не должен повторно загружаться как будто он содержит полную телепрограмму.
         val parsedCacheSignature = sha256Hex(
-            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:9")
+            (playlistEpgIds.map { "id:$it" } + playlistEpgNames.map { "name:$it" } + "parser:10")
                 .sorted().joinToString("|")
         )
         val requestSlot = activePlaylistSlot
@@ -1860,7 +1871,7 @@ class MainActivity : AppCompatActivity() {
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
             // исходный XMLTV, чтобы не продолжать использовать устаревшую копию.
-            val parserRevisionCurrent = prefs.getInt(parserRevisionKey, 0) == 9
+            val parserRevisionCurrent = prefs.getInt(parserRevisionKey, 0) == 10
             val cacheAgeMs = if (lastUpdate > 0L) (System.currentTimeMillis() - lastUpdate).coerceAtLeast(0L) else Long.MAX_VALUE
             val isFresh = cacheExists && parserRevisionCurrent && lastUpdate > 0L && cacheAgeMs < intervalMs
             logEvent("EPG CACHE CHECK: exists=$cacheExists; bytes=${if (cacheFile.exists()) cacheFile.length() else 0L}; urlMatch=${cachedUrl == url}; parserRevision=${prefs.getInt(parserRevisionKey, 0)}; ageMs=$cacheAgeMs; intervalMs=$intervalMs; fresh=$isFresh; force=$force; index=$parsedCacheSignature")
@@ -2464,11 +2475,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun normalizeEpgId(value: String): String = value.trim().lowercase(Locale.ROOT)
 
-    /** Эквивалентно удалению символов вне Unicode L/N, но без Regex на каждый вызов. */
-    private fun normalizeEpgName(value: String): String = buildString(value.length) {
-        for (char in value.lowercase(Locale.ROOT)) {
-            if (char.isLetterOrDigit()) append(char)
+    /**
+     * Нормализация названий XMLTV/M3U. Для вариантов ТВЦ учитываем реальные
+     * написания провайдеров: «ТВЦ +2» == «ТВ Центр (+2)»,
+     * «ТВЦ HD orig» == «ТВ ЦЕНТР - Москва». Сдвиги +2/+4 не смешиваются.
+     */
+    private fun normalizeEpgName(value: String): String {
+        val raw = buildString(value.length) {
+            for (char in value.lowercase(Locale.ROOT)) {
+                if (char.isLetterOrDigit()) append(char)
+            }
         }
+        val suffix = when {
+            raw.startsWith("твцентр") -> raw.removePrefix("твцентр")
+            raw.startsWith("твц") -> raw.removePrefix("твц")
+            else -> return raw
+        }
+        // Сохраняем номер временного сдвига, чтобы +2 и +4 не смешивались.
+        val offset = Regex("^(\\d+)").find(suffix)?.groupValues?.get(1)
+        if (offset != null) return "твц$offset"
+        // HD остаётся отдельной разновидностью; «orig» и «Москва» — служебные подписи.
+        val cleaned = suffix.removeSuffix("original").removeSuffix("orig")
+        if (cleaned.isEmpty() || cleaned == "москва" || cleaned == "moscow" ||
+            cleaned == "московский") return "твц"
+        if (cleaned.startsWith("москва") || cleaned.startsWith("moscow")) return "твц"
+        return "твц$cleaned"
     }
 
     private fun rebuildChannelIndex() {
