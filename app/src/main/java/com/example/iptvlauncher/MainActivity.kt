@@ -894,8 +894,13 @@ class MainActivity : AppCompatActivity() {
         applyStatusAppearance()
         setContentView(root)
 
-        activePlaylistSlot = prefs.getInt("active_playlist_slot", 1).coerceIn(1, 2)
-        val savedUrl = prefs.getString("playlist_${activePlaylistSlot}_url", null) ?: prefs.getString("playlist_url", null)
+        activePlaylistSlot = prefs.getInt("active_playlist_slot", 1).coerceIn(1, 3)
+        val savedUrl = prefs.getString("playlist_${activePlaylistSlot}_url", null)
+            ?: if (activePlaylistSlot == 1) prefs.getString("playlist_url", null) else null
+        val savedEpgUrl = prefs.getString("playlist_${activePlaylistSlot}_epg", null)
+        if (savedEpgUrl != null || activePlaylistSlot != 1) {
+            prefs.edit().putString("epg_url", savedEpgUrl.orEmpty()).apply()
+        }
         val savedUri = prefs.getString("playlist_uri", null)
         val cacheFileAvailable = playlistCacheFile().let { it.exists() && it.length() > 0L }
         val restoredCache = cacheFileAvailable && (prefs.getBoolean("restored_from_backup", false) || prefs.getBoolean("restored_local_playlist", false))
@@ -1082,7 +1087,8 @@ class MainActivity : AppCompatActivity() {
             fun hasNonBlankPreference(key: String): Boolean =
                 backupPrefs.optJSONObject(key)?.optString("value", "")?.isNotBlank() == true
             val hasPlaylistUrl = hasNonBlankPreference("playlist_url") ||
-                hasNonBlankPreference("playlist_1_url") || hasNonBlankPreference("playlist_2_url")
+                hasNonBlankPreference("playlist_1_url") || hasNonBlankPreference("playlist_2_url") ||
+                hasNonBlankPreference("playlist_3_url")
             val editor = prefs.edit().clear()
             val keys = values.keys()
             while (keys.hasNext()) {
@@ -1109,7 +1115,7 @@ class MainActivity : AppCompatActivity() {
             if (restoredCacheBytes != null && !hasPlaylistUrl) editor.remove("playlist_uri")
             editor.apply()
             // Кэш относится к активному слоту из резервной копии; старый общий файл больше не используется.
-            val restoredSlot = (backupPrefs.optJSONObject("active_playlist_slot")?.opt("value") as? Number)?.toInt()?.coerceIn(1, 2) ?: 1
+            val restoredSlot = (backupPrefs.optJSONObject("active_playlist_slot")?.opt("value") as? Number)?.toInt()?.coerceIn(1, 3) ?: 1
             java.io.File(filesDir, "playlist_cache.m3u").delete()
             if (restoredCacheBytes != null) {
                 java.io.File(filesDir, "playlist_cache_$restoredSlot.m3u").writeBytes(restoredCacheBytes)
@@ -1392,12 +1398,15 @@ class MainActivity : AppCompatActivity() {
         setupFocusIndex = 0
         channels.clear()
         channels.addAll(parsed)
-        // Избранные каналы другого плейлиста добавляем в общий список (группа «Избранное»).
+        // Общее избранное доступно при просмотре независимо от активного плейлиста.
+        // Каналы из других источников добавляются в общую категорию «Избранное».
         run {
-            val parsedUrls = HashSet<String>(parsed.size * 2)
-            parsed.forEach { parsedUrls.add(it.url) }
-            favoriteChannels().forEach { fav ->
-                if (fav.group == "Избранное" && fav.url !in parsedUrls) channels.add(fav)
+            val parsedUrls = parsed.mapTo(HashSet()) { it.url }
+            favoriteChannels().forEach { favorite ->
+                if (favorite.group == "Избранное" && favorite.url !in parsedUrls) {
+                    channels.add(favorite)
+                    parsedUrls.add(favorite.url)
+                }
             }
         }
         loadDeadUrls()
@@ -1641,7 +1650,7 @@ class MainActivity : AppCompatActivity() {
             val cacheFile = java.io.File(filesDir, "epg_cache.xmltv")
             val cachedUrl = prefs.getString("epg_cached_url", null)
             val cacheExists = cacheFile.exists() && cacheFile.length() > 0L && cachedUrl == url
-            val intervalHours = epgIntervalHours(activePlaylistSlot)
+            val intervalHours = epgIntervalHours()
             val lastUpdate = prefs.getLong("epg_updated_at", 0L)
             val intervalMs = intervalHours * 60L * 60L * 1000L
             // После смены формата/логики EPG один раз принудительно обновляем
@@ -2249,7 +2258,7 @@ class MainActivity : AppCompatActivity() {
     private fun rebuildChannelIndex() {
         val favorites = favoriteUrls()
         val favoritePosition = HashMap<String, Int>()
-        savedFavoriteOrder().forEachIndexed { i, url -> favoritePosition.putIfAbsent(url, i) }
+        favoriteEntries().forEachIndexed { i, entry -> favoritePosition.putIfAbsent(entry.channel.url, i) }
         channelIndicesByGroup = groups.associateWith { category ->
             val indices = channels.indices.filter { index ->
                 val channel = channels[index]
@@ -2650,8 +2659,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun epgIntervalHours(slot: Int) =
-        prefs.getInt("playlist_${slot}_epg_interval_hours", 24).coerceIn(6, 72)
+    /** Единый интервал проверки/обновления EPG для всех трёх плейлистов. */
+    private fun epgIntervalHours(): Int {
+        val legacyValue = prefs.getInt("playlist_${activePlaylistSlot}_epg_interval_hours", 24)
+        return prefs.getInt("epg_refresh_interval_hours", legacyValue).coerceIn(24, 72)
+    }
     private fun currentPalette(): IntArray =
         palettes[prefs.getInt("channel_palette", 0).mod(palettes.size)]
 
@@ -2664,19 +2676,75 @@ class MainActivity : AppCompatActivity() {
         else -> "Рубин"
     }
 
-    private fun favoriteKey(slot: Int = activePlaylistSlot) = "favorites_$slot"
+    private data class FavoriteEntry(val slot: Int, val channel: TvChannel) {
+        val key: String get() = "$slot\u001F${channel.url}"
+    }
+
+    private fun favoriteKey() = "favorites_all"
     private fun favoriteOrderKey() = "favorite_order_all"
-    private fun favoriteUrlsOf(slot: Int): MutableSet<String> =
-        (prefs.getStringSet(favoriteKey(slot), emptySet()) ?: emptySet()).toMutableSet()
-    /** Адреса избранных каналов из обоих плейлистов. */
-    private fun favoriteUrls(): MutableSet<String> = (favoriteUrlsOf(1) + favoriteUrlsOf(2)).toMutableSet()
+    private fun favoriteIdentity(slot: Int, url: String) = "$slot\u001F$url"
+
+    /**
+     * Мигрирует старые раздельные отметки в единое избранное. Слот остаётся частью
+     * идентификатора: одинаковый URL в двух плейлистах можно различать и подписывать.
+     */
+    private fun ensureGlobalFavoritesMigrated() {
+        if (prefs.contains(favoriteKey())) return
+        val migrated = LinkedHashSet<String>()
+        val oldBySlot = (1..3).associateWith { slot ->
+            (prefs.getStringSet("favorites_$slot", emptySet()) ?: emptySet()).toSet()
+        }
+        oldBySlot.forEach { (slot, urls) -> urls.forEach { migrated.add(favoriteIdentity(slot, it)) } }
+        // Поддержка старого формата до появления трёх плейлистов.
+        (prefs.getStringSet("favorites", emptySet()) ?: emptySet()).forEach {
+            migrated.add(favoriteIdentity(1, it))
+        }
+
+        val ordered = mutableListOf<String>()
+        fun readOrder(key: String): List<String> = runCatching {
+            val json = JSONArray(prefs.getString(key, "[]") ?: "[]")
+            (0 until json.length()).mapNotNull { json.optString(it).takeIf(String::isNotBlank) }
+        }.getOrDefault(emptyList())
+        // Сначала учитываем порядок, который был у каждого старого списка.
+        (1..3).forEach { slot ->
+            readOrder("favorite_order_$slot").forEach { url ->
+                val id = favoriteIdentity(slot, url)
+                if (id in migrated && id !in ordered) ordered.add(id)
+            }
+        }
+        // Старый общий порядок содержал только URL — сопоставляем его со всеми слотами.
+        readOrder("favorite_order_all").forEach { url ->
+            (1..3).forEach { slot ->
+                val id = favoriteIdentity(slot, url)
+                if (id in migrated && id !in ordered) ordered.add(id)
+            }
+        }
+        migrated.forEach { if (it !in ordered) ordered.add(it) }
+        val json = JSONArray().apply { ordered.forEach { put(it) } }
+        prefs.edit().putStringSet(favoriteKey(), migrated).putString(favoriteOrderKey(), json.toString()).apply()
+    }
+
+    private fun favoriteIds(): MutableSet<String> {
+        ensureGlobalFavoritesMigrated()
+        return (prefs.getStringSet(favoriteKey(), emptySet()) ?: emptySet()).toMutableSet()
+    }
+
+    private fun favoriteUrlsOf(slot: Int): MutableSet<String> = favoriteIds()
+        .filter { it.startsWith("$slot\u001F") }
+        .map { it.substringAfter('\u001F') }
+        .toMutableSet()
+
+    /** URL всех каналов общего избранного из плейлистов 1–3. */
+    private fun favoriteUrls(): MutableSet<String> = favoriteIds()
+        .mapNotNull { it.substringAfter('\u001F', "").takeIf(String::isNotBlank) }
+        .toMutableSet()
 
     /** Отдельный кэш M3U для каждого слота; старый общий файл переносится в активный слот один раз. */
     private fun playlistCacheFile(slot: Int = activePlaylistSlot): java.io.File {
         val file = java.io.File(filesDir, "playlist_cache_$slot.m3u")
         if (!file.exists()) {
             val legacy = java.io.File(filesDir, "playlist_cache.m3u")
-            if (legacy.exists() && legacy.length() > 0L && slot == prefs.getInt("active_playlist_slot", 1).coerceIn(1, 2)) {
+            if (legacy.exists() && legacy.length() > 0L && slot == prefs.getInt("active_playlist_slot", 1).coerceIn(1, 3)) {
                 runCatching { legacy.copyTo(file, overwrite = true) }
             }
         }
@@ -2696,29 +2764,60 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun savedFavoriteOrder(): List<String> {
-        fun read(key: String): List<String> = runCatching {
-            val json = JSONArray(prefs.getString(key, "[]") ?: "[]")
+        ensureGlobalFavoritesMigrated()
+        return runCatching {
+            val json = JSONArray(prefs.getString(favoriteOrderKey(), "[]") ?: "[]")
             (0 until json.length()).mapNotNull { json.optString(it).takeIf(String::isNotBlank) }
         }.getOrDefault(emptyList())
-        val global = read(favoriteOrderKey())
-        // Совместимость: прежний порядок хранился отдельно для каждого плейлиста.
-        return if (global.isNotEmpty()) global else read("favorite_order_1") + read("favorite_order_2")
     }
 
-    /** Избранные каналы обоих плейлистов в сохранённом порядке. Каналы неактивного плейлиста получают группу «Избранное». */
+    private fun saveFavoriteIds(ids: Collection<String>) {
+        val unique = ids.distinct()
+        val json = JSONArray().apply { unique.forEach { put(it) } }
+        prefs.edit().putStringSet(favoriteKey(), unique.toSet())
+            .putString(favoriteOrderKey(), json.toString()).apply()
+    }
+
+    private fun saveFavoriteOrder(order: Collection<String>) {
+        val currentIds = favoriteIds()
+        val ordered = order.filter { it in currentIds }.distinct().toMutableList()
+        savedFavoriteOrder().forEach { if (it in currentIds && it !in ordered) ordered.add(it) }
+        currentIds.forEach { if (it !in ordered) ordered.add(it) }
+        val json = JSONArray().apply { ordered.forEach { put(it) } }
+        prefs.edit().putString(favoriteOrderKey(), json.toString()).apply()
+    }
+
+    private fun favoriteEntries(): List<FavoriteEntry> {
+        val ids = favoriteIds()
+        if (ids.isEmpty()) return emptyList()
+        val byId = LinkedHashMap<String, FavoriteEntry>()
+        (1..3).forEach { slot ->
+            channelsOfSlot(slot).forEach { channel ->
+                val id = favoriteIdentity(slot, channel.url)
+                if (id in ids) byId.putIfAbsent(id, FavoriteEntry(slot, channel))
+            }
+        }
+        val order = savedFavoriteOrder()
+        val position = order.withIndex().associate { it.value to it.index }
+        return byId.values.sortedBy { position[it.key] ?: Int.MAX_VALUE }
+    }
+
+    /** Все избранные каналы из трёх плейлистов в едином сохранённом порядке. */
     private fun favoriteChannels(): List<TvChannel> {
+        val ids = favoriteIds()
+        if (ids.isEmpty()) return emptyList()
         val byUrl = LinkedHashMap<String, TvChannel>()
-        for (slot in 1..2) {
-            val set = favoriteUrlsOf(slot)
-            if (set.isEmpty()) continue
-            for (channel in channelsOfSlot(slot)) {
-                if (channel.url in set && channel.url !in byUrl) {
-                    byUrl[channel.url] = if (slot == activePlaylistSlot) channel else channel.copy(group = "Избранное")
+        (1..3).forEach { slot ->
+            channelsOfSlot(slot).forEach { channel ->
+                val id = favoriteIdentity(slot, channel.url)
+                if (id in ids && channel.url !in byUrl) {
+                    byUrl[channel.url] = if (slot == activePlaylistSlot) channel
+                    else channel.copy(group = "Избранное")
                 }
             }
         }
         val position = HashMap<String, Int>()
-        savedFavoriteOrder().forEachIndexed { i, url -> position.putIfAbsent(url, i) }
+        favoriteEntries().forEachIndexed { index, entry -> position.putIfAbsent(entry.channel.url, index) }
         return byUrl.values.sortedBy { position[it.url] ?: Int.MAX_VALUE }
     }
 
@@ -3332,11 +3431,13 @@ class MainActivity : AppCompatActivity() {
 
         section("ПЛЕЙЛИСТЫ")
         settingButton("Активный плейлист: ${activePlaylistSlot}") {
-            val choices = arrayOf("Плейлист 1", "Плейлист 2")
+            val choices = arrayOf("Плейлист 1", "Плейлист 2", "Плейлист 3")
             android.app.AlertDialog.Builder(this).setTitle("Выберите активный плейлист")
                 .setSingleChoiceItems(choices, activePlaylistSlot - 1) { d, which ->
                     activePlaylistSlot = which + 1
-                    prefs.edit().putInt("active_playlist_slot", activePlaylistSlot).apply()
+                    val selectedEpgUrl = prefs.getString("playlist_${activePlaylistSlot}_epg", "").orEmpty()
+                    prefs.edit().putInt("active_playlist_slot", activePlaylistSlot)
+                        .putString("epg_url", selectedEpgUrl).apply()
                     val url = prefs.getString("playlist_${activePlaylistSlot}_url", null)
                     d.dismiss()
                     if (!url.isNullOrBlank()) fetchPlaylist(url, 0, false)
@@ -3346,24 +3447,21 @@ class MainActivity : AppCompatActivity() {
         }
         settingButton("Настройка плейлиста 1") { showPlaylistSourceEditor(1) }
         settingButton("Настройка плейлиста 2") { showPlaylistSourceEditor(2) }
-        fun addEpgIntervalSetting(slot: Int) {
-            val values = intArrayOf(6, 12, 24, 48, 72)
-            val labels = arrayOf("Каждые 6 часов", "Каждые 12 часов", "Каждые 24 часа", "Каждые 48 часов", "Каждые 72 часа")
-            settingButton("Интервал обновления EPG · плейлист $slot: ${epgIntervalHours(slot)} ч") {
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("Обновление EPG · плейлист $slot")
-                    .setSingleChoiceItems(labels, values.indexOf(epgIntervalHours(slot)).coerceAtLeast(0)) { d, which ->
-                        prefs.edit().putInt("playlist_${slot}_epg_interval_hours", values[which]).apply()
-                        d.dismiss()
-                        dialog.dismiss()
-                        showAppearanceSettings()
-                    }
-                    .setNegativeButton("Отмена", null)
-                    .show()
-            }
+        settingButton("Настройка плейлиста 3") { showPlaylistSourceEditor(3) }
+        settingButton("Единый интервал обновления EPG: ${epgIntervalHours()} ч") {
+            val values = intArrayOf(24, 48, 72)
+            val labels = arrayOf("Каждые 24 часа", "Каждые 48 часов", "Каждые 72 часа")
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Обновление EPG для всех плейлистов")
+                .setSingleChoiceItems(labels, values.indexOf(epgIntervalHours()).coerceAtLeast(0)) { d, which ->
+                    prefs.edit().putInt("epg_refresh_interval_hours", values[which]).apply()
+                    d.dismiss()
+                    dialog.dismiss()
+                    showAppearanceSettings()
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
         }
-        addEpgIntervalSetting(1)
-        addEpgIntervalSetting(2)
         val onlyFav = CheckBox(this).apply {
             text = "Только избранные каналы"
             textSize = 14f; setTextColor(0xFFE5EAF2.toInt())
@@ -3401,8 +3499,21 @@ class MainActivity : AppCompatActivity() {
             val source = allPlaylistChannels.ifEmpty { channels.toList() }
             if (source.isNotEmpty()) showCategorySettings(source)
         }
-        settingButton("Настройка избранного") { showFavoritesSettings() }
-        settingButton("Сортировка избранного") { showFavoritesSorting() }
+        settingButton("Настройка общего избранного (плейлисты 1–3)") { showFavoritesSettings() }
+        settingButton("Сортировка общего избранного") { showFavoritesSorting() }
+        settingButton("Очистить общее избранное") {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Очистить общее избранное")
+                .setMessage("Удалить все отметки избранного из плейлистов 1, 2 и 3?")
+                .setPositiveButton("Очистить") { _, _ ->
+                    saveFavoriteIds(emptyList())
+                    (1..3).forEach { prefs.edit().putBoolean("only_favorites_$it", false).apply() }
+                    reapplyCurrentPlaylist()
+                    toast("Общее избранное очищено")
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
         settingButton("Режим видеодекодера") { showDecoderSettings() }
         settingButton("Журнал ошибок и событий") { showDiagnosticLog() }
         settingButton("Открыть настройки приставки") {
@@ -3427,7 +3538,7 @@ class MainActivity : AppCompatActivity() {
                     "Избранное:\n" +
                     "• В меню настроек откройте «Настройка избранного».\n" +
                     "• Вверх / Вниз — выбор канала, OK — поставить или снять галочку.\n" +
-                    "• Изменения сохраняются сразу, BACK — выход. Скрытые категории не показываются.\n\n" +
+                    "• Изменения сохраняются сразу, BACK — выход. В списке показаны каналы всех трёх плейлистов с их номерами.\n\n" +
                     "Настройки приложения: удерживайте OK 3 секунды во время просмотра.\n" +
                     "Главное меню приставки: нажмите и удерживайте кнопку OK на пульте 3 секунды. При возвращении приложение пытается продолжить последний канал."
                 )
@@ -3523,10 +3634,13 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Сохранить") { _, _ ->
                 val address = url.text.toString().trim()
-                prefs.edit().putString("playlist_${slot}_url", address).putString("playlist_${slot}_epg", epg.text.toString().trim()).apply()
+                val epgAddress = epg.text.toString().trim()
+                prefs.edit().putString("playlist_${slot}_url", address)
+                    .putString("playlist_${slot}_epg", epgAddress).apply()
                 if (address.startsWith("http://") || address.startsWith("https://")) {
                     activePlaylistSlot = slot
-                    prefs.edit().putInt("active_playlist_slot", slot).putString("playlist_url", address).putString("epg_url", epg.text.toString().trim()).apply()
+                    prefs.edit().putInt("active_playlist_slot", slot)
+                        .putString("playlist_url", address).putString("epg_url", epgAddress).apply()
                     fetchPlaylist(address, 0, false)
                 } else toast("Адрес плейлиста сохранён")
             }
@@ -3690,15 +3804,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFavoritesSettings() {
+        val visibleSource = (1..3).flatMap { slot -> channelsOfSlot(slot).map { FavoriteEntry(slot, it) } }
+            .distinctBy { it.key }
+        if (visibleSource.isEmpty()) { toast("Сначала загрузите хотя бы один плейлист"); return }
         val source = allPlaylistChannels.ifEmpty { channels.toList() }
-        if (source.isEmpty()) { toast("Сначала загрузите плейлист"); return }
-
-        val hiddenGroups = prefs.getStringSet(
-            "hidden_groups_${activePlaylistSlot}",
-            if (activePlaylistSlot == 1) prefs.getStringSet("hidden_groups", emptySet()) else emptySet()
-        ) ?: emptySet()
-        val visibleSource = source.filter { it.group !in hiddenGroups }
-        if (visibleSource.isEmpty()) { toast("Нет каналов в отображаемых категориях"); return }
 
         val previousChannel = selectedChannel
         val dialog = android.app.Dialog(this)
@@ -3713,7 +3822,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         left.addView(TextView(this).apply {
-            text = "ИЗБРАННОЕ  •  КАНАЛЫ"
+            text = "ОБЩЕЕ ИЗБРАННОЕ  •  ВСЕ ПЛЕЙЛИСТЫ"
             textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(dp(8), dp(8), dp(8), dp(14))
@@ -3754,51 +3863,44 @@ class MainActivity : AppCompatActivity() {
         preview.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
         var firstRow: View? = null
-        // Каналы активного и второго плейлиста: избранное общее, но хранится по слотам.
-        val otherSlot = if (activePlaylistSlot == 1) 2 else 1
-        val otherHidden = prefs.getStringSet("hidden_groups_$otherSlot", emptySet()) ?: emptySet()
-        val otherChannels = channelsOfSlot(otherSlot).filter { it.group !in otherHidden }
-        val entries = ArrayList<Pair<TvChannel, Int>>(visibleSource.size + otherChannels.size)
-        visibleSource.forEach { entries.add(it to activePlaylistSlot) }
-        otherChannels.forEach { entries.add(it to otherSlot) }
-        var lastSlot = -1
-        entries.forEachIndexed { _, (channel, entrySlot) ->
-            if (entrySlot != lastSlot) {
-                lastSlot = entrySlot
-                list.addView(TextView(this).apply {
-                    text = "ПЛЕЙЛИСТ $entrySlot" + if (entrySlot == activePlaylistSlot) " (активный)" else ""
-                    textSize = 15f
-                    setTextColor(currentPalette()[1])
-                    setPadding(dp(8), dp(10), dp(8), dp(4))
-                })
-            }
+        // Единый список каналов из всех трёх источников; слот входит в ID записи.
+        visibleSource.forEach { entry ->
+            val channel = entry.channel
             val checkBox = CheckBox(this).apply {
-                text = channel.name
+                text = "[ПЛЕЙЛИСТ ${entry.slot}] ${channel.name}"
                 textSize = 17f
                 setTextColor(0xFFFFFFFF.toInt())
                 buttonTintList = android.content.res.ColorStateList.valueOf(currentPalette()[1])
-                isChecked = channel.url in favoriteUrlsOf(entrySlot)
+                isChecked = entry.key in favoriteIds()
                 isFocusable = true
                 isFocusableInTouchMode = true
                 minHeight = dp(48)
                 setPadding(dp(8), dp(2), dp(8), dp(2))
                 id = View.generateViewId()
-                tag = channel.url
+                tag = entry.key
                 setOnFocusChangeListener { _, hasFocus ->
                     if (hasFocus) {
-                        val index = channels.indexOfFirst { it.url == channel.url }
-                        if (index >= 0) {
-                            if (index != selectedChannel) playChannel(index)
-                        } else {
-                            previewExternalChannel(channel)
-                        }
+                        if (entry.slot == activePlaylistSlot) {
+                            val index = channels.indexOfFirst { it.url == channel.url }
+                            if (index >= 0) {
+                                if (index != selectedChannel) playChannel(index)
+                            } else previewExternalChannel(channel)
+                        } else previewExternalChannel(channel)
                     }
                 }
             }
             checkBox.setOnCheckedChangeListener { _, checked ->
-                val updated = favoriteUrlsOf(entrySlot)
-                if (checked) updated.add(channel.url) else updated.remove(channel.url)
-                prefs.edit().putStringSet(favoriteKey(entrySlot), updated).apply()
+                val ids = favoriteIds()
+                val order = savedFavoriteOrder().toMutableList()
+                if (checked) {
+                    ids.add(entry.key)
+                    if (entry.key !in order) order.add(entry.key)
+                } else {
+                    ids.remove(entry.key)
+                    order.remove(entry.key)
+                }
+                val orderedIds = order.filter { it in ids } + ids.filter { it !in order }
+                saveFavoriteIds(orderedIds)
             }
             list.addView(checkBox)
             if (firstRow == null) firstRow = checkBox
@@ -3810,7 +3912,8 @@ class MainActivity : AppCompatActivity() {
             // Возвращаем PlayerView на основной экран; выбранный для предпросмотра канал остаётся текущим.
             (playerView.parent as? android.view.ViewGroup)?.removeView(playerView)
             root.addView(playerView, 0, FrameLayout.LayoutParams(-1, -1))
-            val filtered = visiblePlaylistChannels(source)
+            val currentSource = allPlaylistChannels.ifEmpty { source }
+            val filtered = visiblePlaylistChannels(currentSource)
             if (filtered.isNotEmpty()) {
                 val current = channels.indexOfFirst { it.url == channels.getOrNull(selectedChannel)?.url }
                 applyPlaylist(filtered, current.coerceIn(0, filtered.lastIndex), reloadEpg = false)
@@ -3826,7 +3929,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFavoritesSorting() {
-        val ordered = favoriteChannels().toMutableList()
+        val ordered = favoriteEntries().toMutableList()
         if (ordered.isEmpty()) {
             toast("Сначала добавьте каналы в избранное")
             return
@@ -3844,7 +3947,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(0xFF111925.toInt())
         }
         left.addView(TextView(this).apply {
-            text = "СОРТИРОВКА ИЗБРАННОГО"
+            text = "СОРТИРОВКА ОБЩЕГО ИЗБРАННОГО"
             textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(dp(8), dp(8), dp(8), dp(14))
@@ -3891,7 +3994,7 @@ class MainActivity : AppCompatActivity() {
             list.removeAllViews()
             rows.clear()
             movementStatus.text = if (locked) {
-                "● ПЕРЕМЕЩЕНИЕ ВКЛЮЧЕНО\\n${ordered[focusedIndex].name}\\nПозиция: ${focusedIndex + 1} из ${ordered.size}\\n\\nИспользуйте ↑ / ↓"
+                "● ПЕРЕМЕЩЕНИЕ ВКЛЮЧЕНО\\n${ordered[focusedIndex].channel.name}\\nПозиция: ${focusedIndex + 1} из ${ordered.size}\\n\\nИспользуйте ↑ / ↓"
             } else {
                 "● РЕЖИМ ВЫБОРА\\nНажмите ОК на канале, чтобы начать его перемещение."
             }
@@ -3900,9 +4003,9 @@ class MainActivity : AppCompatActivity() {
                 val isFocusedRow = index == focusIndex
                 val row = TextView(this).apply {
                     text = when {
-                        isMoving -> "⬆  ПЕРЕМЕЩАЕТСЯ  ⬇\\n${index + 1}. ${channel.name}"
-                        isFocusedRow -> "➤  ВЫБРАНО\\n${index + 1}. ${channel.name}"
-                        else -> "     ${index + 1}. ${channel.name}"
+                        isMoving -> "⬆  ПЕРЕМЕЩАЕТСЯ  ⬇\\n${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
+                        isFocusedRow -> "➤  ВЫБРАНО\\n${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
+                        else -> "     ${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
                     }
                     textSize = if (isMoving) 17f else 16f
                     gravity = Gravity.CENTER_VERTICAL
@@ -3979,17 +4082,13 @@ class MainActivity : AppCompatActivity() {
         dialog.setCanceledOnTouchOutside(false)
         dialog.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                val json = JSONArray()
-                ordered.forEach { json.put(it.url) }
-                prefs.edit().putString(favoriteOrderKey(), json.toString()).apply()
+                saveFavoriteOrder(ordered.map { it.key })
                 dialog.dismiss()
                 true
             } else false
         }
         dialog.setOnDismissListener {
-            val json = JSONArray()
-            ordered.forEach { json.put(it.url) }
-            prefs.edit().putString(favoriteOrderKey(), json.toString()).apply()
+            saveFavoriteOrder(ordered.map { it.key })
         }
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
