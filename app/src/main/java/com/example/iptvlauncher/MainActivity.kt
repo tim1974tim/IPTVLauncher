@@ -2979,6 +2979,19 @@ class MainActivity : AppCompatActivity() {
         return parsed
     }
 
+    /** Скрытые категории хранятся отдельно для каждого плейлиста. */
+    private fun hiddenGroupsOfSlot(slot: Int): Set<String> =
+        prefs.getStringSet(
+            "hidden_groups_$slot",
+            if (slot == 1) prefs.getStringSet("hidden_groups", emptySet()) else emptySet()
+        ) ?: emptySet()
+
+    /** Каналы только из отображаемых категорий конкретного плейлиста. */
+    private fun visibleChannelsOfSlot(slot: Int): List<TvChannel> {
+        val hidden = hiddenGroupsOfSlot(slot)
+        return channelsOfSlot(slot).filter { it.group !in hidden }
+    }
+
     private fun savedFavoriteOrder(): List<String> {
         ensureGlobalFavoritesMigrated()
         return runCatching {
@@ -4019,7 +4032,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFavoritesSettings() {
-        val visibleSource = (1..3).flatMap { slot -> channelsOfSlot(slot).map { FavoriteEntry(slot, it) } }
+        // В настройках общего избранного показываем только каналы из видимых
+        // категорий каждого плейлиста. Фильтр нельзя брать только для активного слота:
+        // у плейлистов 1–3 независимые наборы скрытых категорий.
+        val visibleSource = (1..3).flatMap { slot -> visibleChannelsOfSlot(slot).map { FavoriteEntry(slot, it) } }
             .distinctBy { it.key }
         if (visibleSource.isEmpty()) { toast("Сначала загрузите хотя бы один плейлист"); return }
         val source = allPlaylistChannels.ifEmpty { channels.toList() }
