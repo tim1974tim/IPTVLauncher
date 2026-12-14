@@ -214,6 +214,12 @@ class MainActivity : AppCompatActivity() {
     private var endedRetryCount = 0
     // Автовосстановление потока: сетевые сбои и зависшая буферизация.
     private var recoveryCount = 0
+    // Заголовки (User-Agent, Referer…) текущего канала: подставляются во все HTTP-запросы потока.
+    @Volatile private var currentStreamHeaders: Map<String, String> = emptyMap()
+    // Каналы, отмеченные проверкой как неотвечающие (по адресу), для активного плейлиста.
+    private var deadUrls: Set<String> = emptySet()
+    private var channelCheckRunning = false
+    private val slotChannelMemo = HashMap<Int, Triple<Long, Long, List<TvChannel>>>()
     private var bufferingStartedAt = 0L
     private val bufferingWatchdogRunnable = Runnable {
         if (isFinishing || channels.isEmpty() || !::player.isInitialized) return@Runnable
@@ -233,6 +239,7 @@ class MainActivity : AppCompatActivity() {
         val index = selectedChannel
         if (isFinishing || index !in channels.indices) return
         logEvent("ПЕРЕЗАПУСК ПОТОКА ($reason); канал=${channels[index].name}")
+        currentStreamHeaders = channels[index].headers
         player.stop()
         player.clearMediaItems()
         player.setMediaItem(MediaItem.fromUri(channels[index].url))
@@ -460,6 +467,21 @@ class MainActivity : AppCompatActivity() {
             .setConnectTimeoutMs(20_000)
             .setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(true)
+        // Добавляет заголовки текущего канала (из #EXTVLCOPT / #KODIPROP / |Header=value) ко всем запросам потока.
+        val headerAwareDataSourceFactory = androidx.media3.datasource.ResolvingDataSource.Factory(
+            streamDataSourceFactory,
+            object : androidx.media3.datasource.ResolvingDataSource.Resolver {
+                override fun resolveDataSpec(dataSpec: androidx.media3.datasource.DataSpec): androidx.media3.datasource.DataSpec {
+                    val extra = currentStreamHeaders
+                    if (extra.isEmpty()) return dataSpec
+                    val scheme = dataSpec.uri.scheme
+                    if (scheme != "http" && scheme != "https") return dataSpec
+                    val merged = HashMap<String, String>(dataSpec.httpRequestHeaders)
+                    merged.putAll(extra)
+                    return dataSpec.buildUpon().setHttpRequestHeaders(merged).build()
+                }
+            }
+        )
         // Режим выбирается пользователем в меню декодера.
         // 0 auto; 1 hardware preferred; 2 hardware only; 3 software preferred;
         // 4 software only; 5 standard selector + Media3 decoder fallback; 6 software audio preferred, hardware video preferred.
@@ -577,7 +599,7 @@ class MainActivity : AppCompatActivity() {
 
         player = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(streamDataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(headerAwareDataSourceFactory))
             .build()
         // Используем системный музыкальный поток Android, чтобы VOL+/VOL− на пульте
         // регулировали громкость приставки так же, как в других видеоплеерах.
@@ -787,6 +809,12 @@ class MainActivity : AppCompatActivity() {
                 if (playbackState == androidx.media3.common.Player.STATE_READY) {
                     endedRetryCount = 0
                     recoveryCount = 0
+                    channels.getOrNull(selectedChannel)?.url?.let { readyUrl ->
+                        if (readyUrl in deadUrls) {
+                            deadUrls = deadUrls - readyUrl
+                            prefs.edit().putStringSet("dead_channels_$activePlaylistSlot", HashSet(deadUrls)).apply()
+                        }
+                    }
                     endedRetryChannelIndex = selectedChannel
                 }
                 if (playbackState == androidx.media3.common.Player.STATE_ENDED && !endedDialogShown && channels.isNotEmpty()) {
@@ -869,12 +897,12 @@ class MainActivity : AppCompatActivity() {
         activePlaylistSlot = prefs.getInt("active_playlist_slot", 1).coerceIn(1, 2)
         val savedUrl = prefs.getString("playlist_${activePlaylistSlot}_url", null) ?: prefs.getString("playlist_url", null)
         val savedUri = prefs.getString("playlist_uri", null)
-        val cacheFileAvailable = java.io.File(filesDir, "playlist_cache.m3u").let { it.exists() && it.length() > 0L }
+        val cacheFileAvailable = playlistCacheFile().let { it.exists() && it.length() > 0L }
         val restoredCache = cacheFileAvailable && (prefs.getBoolean("restored_from_backup", false) || prefs.getBoolean("restored_local_playlist", false))
         when {
             restoredCache -> {
                 prefs.edit().remove("restored_from_backup").apply()
-                val cache = java.io.File(filesDir, "playlist_cache.m3u")
+                val cache = playlistCacheFile()
                 thread(name = "restored-playlist-cache") {
                     val parsed = runCatching { M3uParser.parse(cache.readText()) }.getOrDefault(emptyList())
                     runOnUiThread {
@@ -892,7 +920,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             savedUrl != null -> {
-                val cache = java.io.File(filesDir, "playlist_cache.m3u")
+                val cache = playlistCacheFile()
                 if (cache.exists() && cache.length() > 0L) {
                     thread(name = "playlist-cache") {
                         val parsed = runCatching { M3uParser.parse(cache.readText()) }.getOrDefault(emptyList())
@@ -1013,7 +1041,7 @@ class MainActivity : AppCompatActivity() {
             values.put(key, item)
         }
         root.put("preferences", values)
-        val cache = java.io.File(filesDir, "playlist_cache.m3u")
+        val cache = playlistCacheFile()
         if (cache.exists() && cache.length() <= 30L * 1024L * 1024L) {
             root.put("playlistCacheBase64", Base64.encodeToString(cache.readBytes(), Base64.NO_WRAP))
         }
@@ -1080,10 +1108,13 @@ class MainActivity : AppCompatActivity() {
                 .putBoolean("first_launch_banner_shown", true)
             if (restoredCacheBytes != null && !hasPlaylistUrl) editor.remove("playlist_uri")
             editor.apply()
+            // Кэш относится к активному слоту из резервной копии; старый общий файл больше не используется.
+            val restoredSlot = (backupPrefs.optJSONObject("active_playlist_slot")?.opt("value") as? Number)?.toInt()?.coerceIn(1, 2) ?: 1
+            java.io.File(filesDir, "playlist_cache.m3u").delete()
             if (restoredCacheBytes != null) {
-                java.io.File(filesDir, "playlist_cache.m3u").writeBytes(restoredCacheBytes)
+                java.io.File(filesDir, "playlist_cache_$restoredSlot.m3u").writeBytes(restoredCacheBytes)
             } else {
-                java.io.File(filesDir, "playlist_cache.m3u").delete()
+                java.io.File(filesDir, "playlist_cache_$restoredSlot.m3u").delete()
             }
             pendingBackupJson = null
             toast("Настройки восстановлены. Перезапуск приложения…")
@@ -1221,6 +1252,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         toast("Загрузка плейлиста…")
+        val downloadSlot = activePlaylistSlot
         thread(name = "playlist-download") {
             try {
                 val client = OkHttpClient.Builder()
@@ -1236,7 +1268,7 @@ class MainActivity : AppCompatActivity() {
                     body.string()
                 }
                 val parsed = M3uParser.parse(data)
-                runCatching { java.io.File(filesDir, "playlist_cache.m3u").writeText(data) }
+                runCatching { playlistCacheFile(downloadSlot).writeText(data) }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (parsed.isEmpty()) toast("В ответе сервера не найдены каналы M3U")
@@ -1260,7 +1292,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadPlaylist(data: String) {
-        runCatching { java.io.File(filesDir, "playlist_cache.m3u").writeText(data) }
+        runCatching { playlistCacheFile().writeText(data) }
         prefs.edit().putBoolean("restored_local_playlist", false).apply()
         thread(name = "playlist-parse") {
             val parsed = M3uParser.parse(data)
@@ -1360,6 +1392,19 @@ class MainActivity : AppCompatActivity() {
         setupFocusIndex = 0
         channels.clear()
         channels.addAll(parsed)
+        // Избранные каналы другого плейлиста добавляем в общий список (группа «Избранное»).
+        run {
+            val parsedUrls = HashSet<String>(parsed.size * 2)
+            parsed.forEach { parsedUrls.add(it.url) }
+            favoriteChannels().forEach { fav ->
+                if (fav.group == "Избранное" && fav.url !in parsedUrls) channels.add(fav)
+            }
+        }
+        loadDeadUrls()
+        if (prefs.getBoolean("hide_dead_$activePlaylistSlot", false) && deadUrls.isNotEmpty()) {
+            val alive = channels.filter { it.url !in deadUrls }
+            if (alive.isNotEmpty()) { channels.clear(); channels.addAll(alive) }
+        }
         val currentUrls = channels.map { it.url }.toSet()
         val favs = favoriteChannels().map { it.url }.filter { it in currentUrls }.toSet()
         groups = (if (favs.isNotEmpty()) listOf("Избранное") else emptyList()) +
@@ -1417,6 +1462,7 @@ class MainActivity : AppCompatActivity() {
         isChannelBuffering = true
         statusHandler.removeCallbacks(hideStatusRunnable)
         playbackBar.visibility = View.VISIBLE
+        currentStreamHeaders = channels[index].headers
         player.setMediaItem(MediaItem.fromUri(channels[index].url))
         player.prepare()
         player.playWhenReady = true
@@ -2202,11 +2248,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildChannelIndex() {
         val favorites = favoriteUrls()
+        val favoritePosition = HashMap<String, Int>()
+        savedFavoriteOrder().forEachIndexed { i, url -> favoritePosition.putIfAbsent(url, i) }
         channelIndicesByGroup = groups.associateWith { category ->
-            channels.indices.filter { index ->
+            val indices = channels.indices.filter { index ->
                 val channel = channels[index]
                 if (category == "Избранное") channel.url in favorites else channel.group == category
             }
+            if (category == "Избранное") indices.sortedBy { favoritePosition[channels[it].url] ?: Int.MAX_VALUE } else indices
         }
     }
 
@@ -2273,7 +2322,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun styleChannelRow(row: Button, index: Int) {
         val isSelected = index == selectedChannel
-        row.text = (if (isSelected) "▶  " else "   ") + channels[index].name
+        val isDead = channels[index].url in deadUrls
+        row.text = (if (isSelected) "▶  " else "   ") + (if (isDead) "✕ " else "") + channels[index].name
         row.apply {
             isAllCaps = false
             textSize = 17f
@@ -2290,7 +2340,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 elevation = dp(4).toFloat()
             } else {
-                setTextColor(0xFFE0E7F0.toInt())
+                setTextColor(if (isDead) 0xFF7F8A99.toInt() else 0xFFE0E7F0.toInt())
                 setTypeface(typeface, android.graphics.Typeface.NORMAL)
                 // Возвращаем штатный фон кнопки, сохранённый при создании строки.
                 (tag as? android.graphics.drawable.Drawable)?.let { background = it }
@@ -2530,8 +2580,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (browserVisible) {
                 val currentGroupName = groups[groupIndex]
-                val favoriteSet = if (currentGroupName == "Избранное") favoriteUrls() else emptySet<String>()
-                val visible = channels.indices.filter { if (currentGroupName == "Избранное") channels[it].url in favoriteSet else channels[it].group == currentGroupName }
+                val visible = channelIndicesByGroup[currentGroupName].orEmpty()
                 if (visible.isNotEmpty()) {
                     val position = visible.indexOf(selectedChannel).coerceAtLeast(0)
                     when (keyCode) {
@@ -2615,17 +2664,62 @@ class MainActivity : AppCompatActivity() {
         else -> "Рубин"
     }
 
-    private fun favoriteKey() = "favorites_${activePlaylistSlot}"
-    private fun favoriteOrderKey() = "favorite_order_${activePlaylistSlot}"
-    private fun favoriteUrls(): MutableSet<String> = (prefs.getStringSet(favoriteKey(), emptySet()) ?: emptySet()).toMutableSet()
-    private fun favoriteChannels(): List<TvChannel> {
-        val favorites = allPlaylistChannels.filter { it.url in favoriteUrls() }
-        val savedOrder = runCatching {
-            val json = JSONArray(prefs.getString(favoriteOrderKey(), "[]") ?: "[]")
+    private fun favoriteKey(slot: Int = activePlaylistSlot) = "favorites_$slot"
+    private fun favoriteOrderKey() = "favorite_order_all"
+    private fun favoriteUrlsOf(slot: Int): MutableSet<String> =
+        (prefs.getStringSet(favoriteKey(slot), emptySet()) ?: emptySet()).toMutableSet()
+    /** Адреса избранных каналов из обоих плейлистов. */
+    private fun favoriteUrls(): MutableSet<String> = (favoriteUrlsOf(1) + favoriteUrlsOf(2)).toMutableSet()
+
+    /** Отдельный кэш M3U для каждого слота; старый общий файл переносится в активный слот один раз. */
+    private fun playlistCacheFile(slot: Int = activePlaylistSlot): java.io.File {
+        val file = java.io.File(filesDir, "playlist_cache_$slot.m3u")
+        if (!file.exists()) {
+            val legacy = java.io.File(filesDir, "playlist_cache.m3u")
+            if (legacy.exists() && legacy.length() > 0L && slot == prefs.getInt("active_playlist_slot", 1).coerceIn(1, 2)) {
+                runCatching { legacy.copyTo(file, overwrite = true) }
+            }
+        }
+        return file
+    }
+
+    /** Каналы указанного слота: активный берётся из памяти, второй читается из своего кэша. */
+    private fun channelsOfSlot(slot: Int): List<TvChannel> {
+        if (slot == activePlaylistSlot && allPlaylistChannels.isNotEmpty()) return allPlaylistChannels
+        val file = playlistCacheFile(slot)
+        if (!file.exists() || file.length() == 0L) return emptyList()
+        val memo = slotChannelMemo[slot]
+        if (memo != null && memo.first == file.lastModified() && memo.second == file.length()) return memo.third
+        val parsed = runCatching { M3uParser.parse(file.readText()) }.getOrDefault(emptyList())
+        slotChannelMemo[slot] = Triple(file.lastModified(), file.length(), parsed)
+        return parsed
+    }
+
+    private fun savedFavoriteOrder(): List<String> {
+        fun read(key: String): List<String> = runCatching {
+            val json = JSONArray(prefs.getString(key, "[]") ?: "[]")
             (0 until json.length()).mapNotNull { json.optString(it).takeIf(String::isNotBlank) }
         }.getOrDefault(emptyList())
-        val byUrl = favorites.associateBy { it.url }
-        return savedOrder.mapNotNull { byUrl[it] } + favorites.filter { it.url !in savedOrder.toSet() }
+        val global = read(favoriteOrderKey())
+        // Совместимость: прежний порядок хранился отдельно для каждого плейлиста.
+        return if (global.isNotEmpty()) global else read("favorite_order_1") + read("favorite_order_2")
+    }
+
+    /** Избранные каналы обоих плейлистов в сохранённом порядке. Каналы неактивного плейлиста получают группу «Избранное». */
+    private fun favoriteChannels(): List<TvChannel> {
+        val byUrl = LinkedHashMap<String, TvChannel>()
+        for (slot in 1..2) {
+            val set = favoriteUrlsOf(slot)
+            if (set.isEmpty()) continue
+            for (channel in channelsOfSlot(slot)) {
+                if (channel.url in set && channel.url !in byUrl) {
+                    byUrl[channel.url] = if (slot == activePlaylistSlot) channel else channel.copy(group = "Избранное")
+                }
+            }
+        }
+        val position = HashMap<String, Int>()
+        savedFavoriteOrder().forEachIndexed { i, url -> position.putIfAbsent(url, i) }
+        return byUrl.values.sortedBy { position[it.url] ?: Int.MAX_VALUE }
     }
 
     private fun visiblePlaylistChannels(source: List<TvChannel>): List<TvChannel> {
@@ -3302,6 +3396,7 @@ class MainActivity : AppCompatActivity() {
         settingButton("Диагностика телепрограммы по каналам") {
             showEpgDiagnostics()
         }
+        settingButton("Проверка каналов (найти нерабочие)") { showChannelCheckMenu() }
         settingButton("Выбор категорий плейлиста") {
             val source = allPlaylistChannels.ifEmpty { channels.toList() }
             if (source.isNotEmpty()) showCategorySettings(source)
@@ -3442,6 +3537,158 @@ class MainActivity : AppCompatActivity() {
         editorDialog.show()
     }
 
+    /** Предпросмотр канала, которого нет в текущем списке (например, из второго плейлиста). */
+    private fun previewExternalChannel(channel: TvChannel) {
+        logEvent("Предпросмотр канала другого плейлиста: ${channel.name}")
+        currentStreamHeaders = channel.headers
+        player.setMediaItem(MediaItem.fromUri(channel.url))
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    private fun loadDeadUrls() {
+        deadUrls = (prefs.getStringSet("dead_channels_$activePlaylistSlot", emptySet()) ?: emptySet()).toHashSet()
+    }
+
+    private fun reapplyCurrentPlaylist() {
+        val source = allPlaylistChannels.ifEmpty { channels.toList() }
+        val filtered = visiblePlaylistChannels(source)
+        if (filtered.isNotEmpty()) applyPlaylist(filtered, selectedChannel, reloadEpg = false)
+    }
+
+    private fun showChannelCheckMenu() {
+        if (channels.isEmpty()) { toast("Сначала загрузите плейлист"); return }
+        val category = groups.getOrNull(groupIndex)
+        val favorites = favoriteUrls()
+        val categoryList = if (category == "Избранное") channels.filter { it.url in favorites } else channels.filter { it.group == category }
+        val favoriteList = channels.filter { it.url in favorites }
+        val allList = channels.toList()
+        val options = arrayOf(
+            "Текущая категория (${categoryList.size})",
+            "Избранное (${favoriteList.size})",
+            "Весь список (${allList.size})"
+        )
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Проверка каналов")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> runChannelCheck(categoryList, "категория")
+                    1 -> runChannelCheck(favoriteList, "избранное")
+                    else -> runChannelCheck(allList, "весь список")
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    /** Один запрос к потоку: канал считается рабочим, если сервер ответил 2xx и отдал хотя бы байт данных. */
+    private fun probeStream(client: OkHttpClient, channel: TvChannel): Boolean {
+        if (!channel.url.startsWith("http", ignoreCase = true)) return true
+        return try {
+            val builder = Request.Builder().url(channel.url)
+            channel.headers.forEach { (key, value) -> builder.header(key, value) }
+            client.newCall(builder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@use false
+                val body = response.body ?: return@use false
+                val buffer = okio.Buffer()
+                body.source().read(buffer, 1024L) > 0L
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun runChannelCheck(list: List<TvChannel>, scope: String) {
+        if (list.isEmpty()) { toast("Нет каналов для проверки"); return }
+        if (channelCheckRunning) { toast("Проверка уже выполняется"); return }
+        channelCheckRunning = true
+        val slot = activePlaylistSlot
+        val total = list.size
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val progress = TextView(this).apply {
+            text = "Проверено 0 из $total\n\nПроверка открывает соединения с сервером провайдера. " +
+                "Если тариф ограничивает число потоков, часть рабочих каналов может ошибочно отметиться — отметки можно сбросить."
+            textSize = 16f
+            setTextColor(0xFFE5EAF2.toInt())
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+        }
+        val progressDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Проверка каналов: $scope")
+            .setView(progress)
+            .setCancelable(false)
+            .setNegativeButton("Остановить") { _, _ -> cancelled.set(true) }
+            .create()
+        progressDialog.show()
+        logEvent("ПРОВЕРКА КАНАЛОВ: начало; область=$scope; каналов=$total")
+        thread(name = "channel-check") {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            val client = OkHttpClient.Builder()
+                .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val deadNow = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            val aliveNow = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            val done = java.util.concurrent.atomic.AtomicInteger(0)
+            val latch = java.util.concurrent.CountDownLatch(total)
+            // Два параллельных запроса: больше может превысить лимит подключений у провайдера.
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+            list.forEach { channel ->
+                pool.execute {
+                    try {
+                        if (!cancelled.get()) {
+                            var ok = probeStream(client, channel)
+                            if (!ok && !cancelled.get()) {
+                                Thread.sleep(600L)
+                                ok = probeStream(client, channel)
+                            }
+                            if (ok) aliveNow.add(channel.url) else if (!cancelled.get()) deadNow.add(channel.url)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        val n = done.incrementAndGet()
+                        latch.countDown()
+                        if (n % 4 == 0 || n == total) runOnUiThread {
+                            if (!isFinishing && progressDialog.isShowing) {
+                                progress.text = "Проверено $n из $total\nНе отвечают: ${deadNow.size}"
+                            }
+                        }
+                    }
+                }
+            }
+            latch.await()
+            pool.shutdown()
+            runOnUiThread {
+                channelCheckRunning = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                runCatching { progressDialog.dismiss() }
+                val merged = HashSet<String>(prefs.getStringSet("dead_channels_$slot", emptySet()) ?: emptySet())
+                merged.removeAll(aliveNow)
+                merged.addAll(deadNow)
+                prefs.edit().putStringSet("dead_channels_$slot", merged).apply()
+                if (slot == activePlaylistSlot) deadUrls = merged
+                val checked = aliveNow.size + deadNow.size
+                logEvent("ПРОВЕРКА КАНАЛОВ: завершена; проверено=$checked из $total; не отвечают=${deadNow.size}; остановлена=${cancelled.get()}")
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Результат проверки")
+                    .setMessage("Проверено: $checked из $total\nРаботают: ${aliveNow.size}\nНе отвечают: ${deadNow.size}\n\nНеотвечающие каналы помечены ✕ в списке.")
+                    .setPositiveButton("Скрыть нерабочие") { _, _ ->
+                        prefs.edit().putBoolean("hide_dead_$slot", true).apply()
+                        if (slot == activePlaylistSlot) reapplyCurrentPlaylist()
+                    }
+                    .setNeutralButton("Сбросить отметки") { _, _ ->
+                        prefs.edit().remove("dead_channels_$slot").putBoolean("hide_dead_$slot", false).apply()
+                        if (slot == activePlaylistSlot) {
+                            deadUrls = emptySet()
+                            reapplyCurrentPlaylist()
+                        }
+                    }
+                    .setNegativeButton("Закрыть", null)
+                    .show()
+            }
+        }
+    }
+
     private fun showFavoritesSettings() {
         val source = allPlaylistChannels.ifEmpty { channels.toList() }
         if (source.isEmpty()) { toast("Сначала загрузите плейлист"); return }
@@ -3507,13 +3754,30 @@ class MainActivity : AppCompatActivity() {
         preview.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
         var firstRow: View? = null
-        visibleSource.forEachIndexed { position, channel ->
+        // Каналы активного и второго плейлиста: избранное общее, но хранится по слотам.
+        val otherSlot = if (activePlaylistSlot == 1) 2 else 1
+        val otherHidden = prefs.getStringSet("hidden_groups_$otherSlot", emptySet()) ?: emptySet()
+        val otherChannels = channelsOfSlot(otherSlot).filter { it.group !in otherHidden }
+        val entries = ArrayList<Pair<TvChannel, Int>>(visibleSource.size + otherChannels.size)
+        visibleSource.forEach { entries.add(it to activePlaylistSlot) }
+        otherChannels.forEach { entries.add(it to otherSlot) }
+        var lastSlot = -1
+        entries.forEachIndexed { _, (channel, entrySlot) ->
+            if (entrySlot != lastSlot) {
+                lastSlot = entrySlot
+                list.addView(TextView(this).apply {
+                    text = "ПЛЕЙЛИСТ $entrySlot" + if (entrySlot == activePlaylistSlot) " (активный)" else ""
+                    textSize = 15f
+                    setTextColor(currentPalette()[1])
+                    setPadding(dp(8), dp(10), dp(8), dp(4))
+                })
+            }
             val checkBox = CheckBox(this).apply {
                 text = channel.name
                 textSize = 17f
                 setTextColor(0xFFFFFFFF.toInt())
                 buttonTintList = android.content.res.ColorStateList.valueOf(currentPalette()[1])
-                isChecked = channel.url in favoriteUrls()
+                isChecked = channel.url in favoriteUrlsOf(entrySlot)
                 isFocusable = true
                 isFocusableInTouchMode = true
                 minHeight = dp(48)
@@ -3523,17 +3787,21 @@ class MainActivity : AppCompatActivity() {
                 setOnFocusChangeListener { _, hasFocus ->
                     if (hasFocus) {
                         val index = channels.indexOfFirst { it.url == channel.url }
-                        if (index >= 0 && index != selectedChannel) playChannel(index)
+                        if (index >= 0) {
+                            if (index != selectedChannel) playChannel(index)
+                        } else {
+                            previewExternalChannel(channel)
+                        }
                     }
                 }
             }
             checkBox.setOnCheckedChangeListener { _, checked ->
-                val updated = favoriteUrls()
+                val updated = favoriteUrlsOf(entrySlot)
                 if (checked) updated.add(channel.url) else updated.remove(channel.url)
-                prefs.edit().putStringSet(favoriteKey(), updated).apply()
+                prefs.edit().putStringSet(favoriteKey(entrySlot), updated).apply()
             }
             list.addView(checkBox)
-            if (position == 0) firstRow = checkBox
+            if (firstRow == null) firstRow = checkBox
         }
 
         dialog.setContentView(screen)
