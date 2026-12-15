@@ -446,6 +446,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Плановая проверка срока EPG: приставка может работать сутками без перезапуска приложения.
+        statusHandler.removeCallbacks(epgStaleCheckRunnable)
+        statusHandler.postDelayed(epgStaleCheckRunnable, 60_000L)
         // После возврата из свернутого состояния восстанавливаем последний канал.
         if (::player.isInitialized && channels.isNotEmpty() && !browserVisible) {
             applyInterfaceOpacity()
@@ -2906,6 +2909,68 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Устарел ли сохранённый XMLTV этого адреса (кэш есть, но старше общего интервала). */
+    private fun isEpgStale(url: String): Boolean {
+        if (!epgCacheFile(url).let { it.exists() && it.length() > 0L }) return false
+        val updated = prefs.getLong(epgUpdatedAtKey(url), 0L)
+        if (updated <= 0L) return false
+        return System.currentTimeMillis() - updated >= epgIntervalHours() * 3_600_000L
+    }
+
+    // Раз в 30 минут проверяем срок EPG активного плейлиста и обновляем его, когда интервал истёк.
+    private val epgStaleCheckRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            val url = prefs.getString("epg_url", "")?.trim().orEmpty()
+            if (url.startsWith("http", ignoreCase = true) && channels.isNotEmpty() &&
+                !epgLoading && !epgRequestInProgress && !epgBatchInProgress && isEpgStale(url)) {
+                logEvent("EPG: интервал ${epgIntervalHours()} ч истёк; плановое обновление активного плейлиста")
+                loadEpgIfConfigured(force = false)
+            }
+            statusHandler.postDelayed(this, 30L * 60L * 1000L)
+        }
+    }
+
+    /** Состояние EPG всех трёх плейлистов: когда обновлён и когда наступит срок. */
+    private fun showEpgSlotStatus() {
+        val intervalHours = epgIntervalHours()
+        val intervalMs = intervalHours * 3_600_000L
+        val now = System.currentTimeMillis()
+        val formatter = java.text.SimpleDateFormat("dd.MM HH:mm", Locale.getDefault())
+        val message = buildString {
+            append("Общий интервал: каждые $intervalHours ч\n")
+            append("Активный плейлист проверяется при запуске, при смене плейлиста и раз в 30 минут. ")
+            append("Неактивные обновляются при переключении на них или кнопкой принудительного обновления.\n\n")
+            for (slot in 1..3) {
+                val saved = prefs.getString("playlist_${slot}_epg", null)?.takeIf { it.isNotBlank() }
+                val url = (saved ?: if (slot == activePlaylistSlot) prefs.getString("epg_url", "") else "").orEmpty().trim()
+                append("Плейлист $slot${if (slot == activePlaylistSlot) " (активный)" else ""}\n")
+                if (url.isBlank()) { append("  адрес EPG не задан\n\n"); continue }
+                val file = epgCacheFile(url)
+                val updated = prefs.getLong(epgUpdatedAtKey(url), 0L)
+                if (!file.exists() || file.length() == 0L || updated <= 0L) {
+                    append("  сохранённой копии нет — загрузится при открытии плейлиста\n\n")
+                    continue
+                }
+                val ageHours = (now - updated) / 3_600_000L
+                append("  обновлён: ${formatter.format(java.util.Date(updated))} ($ageHours ч назад), ${file.length() / (1024 * 1024)} МБ\n")
+                val due = updated + intervalMs
+                if (prefs.getInt(epgParserRevisionKey(url), 0) != 10) {
+                    append("  будет обновлён после смены версии разбора EPG\n\n")
+                } else if (now >= due) {
+                    append("  срок истёк — обновится при ближайшей проверке\n\n")
+                } else {
+                    append("  следующее обновление не раньше ${formatter.format(java.util.Date(due))}\n\n")
+                }
+            }
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Состояние EPG по плейлистам")
+            .setMessage(message.trim())
+            .setPositiveButton("Закрыть", null)
+            .show()
+    }
+
     /** Единый интервал проверки/обновления EPG для всех трёх плейлистов. */
     private fun epgIntervalHours(): Int {
         val legacyValue = prefs.getInt("playlist_${activePlaylistSlot}_epg_interval_hours", 24)
@@ -3753,6 +3818,7 @@ class MainActivity : AppCompatActivity() {
         settingButton("Диагностика телепрограммы по каналам") {
             showEpgDiagnostics()
         }
+        settingButton("Состояние EPG по плейлистам") { showEpgSlotStatus() }
         settingButton("Проверка каналов (найти нерабочие)") { showChannelCheckMenu() }
         settingButton("Выбор категорий плейлиста") {
             val source = allPlaylistChannels.ifEmpty { channels.toList() }
@@ -4504,6 +4570,7 @@ class MainActivity : AppCompatActivity() {
         statusHandler.removeCallbacks(hideStatusRunnable)
         statusHandler.removeCallbacks(longOkRunnable)
         statusHandler.removeCallbacks(bufferingWatchdogRunnable)
+        statusHandler.removeCallbacks(epgStaleCheckRunnable)
         logEvent("Завершение приложения")
         if (::player.isInitialized) player.release()
         super.onDestroy()
