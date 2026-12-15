@@ -4235,7 +4235,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(18))
         })
         right.addView(TextView(this@MainActivity).apply {
-            text = "ВВЕРХ / ВНИЗ — выбрать канал\\n\\nОК — начать перемещение\\n\\nВВЕРХ / ВНИЗ — изменить его позицию\\n\\nОК — завершить перемещение\\n\\nНАЗАД — сохранить и выйти"
+            text = "ВВЕРХ / ВНИЗ — выбрать канал\n\nОК — начать перемещение\n\nВВЕРХ / ВНИЗ — изменить его позицию\n\nОК — завершить перемещение\n\nНАЗАД — сохранить и выйти"
             textSize = 17f
             setTextColor(0xFFD5DFEC.toInt())
             setLineSpacing(dp(3).toFloat(), 1f)
@@ -4256,17 +4256,17 @@ class MainActivity : AppCompatActivity() {
             list.removeAllViews()
             rows.clear()
             movementStatus.text = if (locked) {
-                "● ПЕРЕМЕЩЕНИЕ ВКЛЮЧЕНО\\n${ordered[focusedIndex].channel.name}\\nПозиция: ${focusedIndex + 1} из ${ordered.size}\\n\\nИспользуйте ↑ / ↓"
+                "● ПЕРЕМЕЩЕНИЕ ВКЛЮЧЕНО\n${ordered[focusedIndex].channel.name}\nПозиция: ${focusedIndex + 1} из ${ordered.size}\n\nИспользуйте ↑ / ↓"
             } else {
-                "● РЕЖИМ ВЫБОРА\\nНажмите ОК на канале, чтобы начать его перемещение."
+                "● РЕЖИМ ВЫБОРА\nНажмите ОК на канале, чтобы начать его перемещение."
             }
             ordered.forEachIndexed { index, channel ->
                 val isMoving = locked && index == focusedIndex
                 val isFocusedRow = index == focusIndex
                 val row = TextView(this).apply {
                     text = when {
-                        isMoving -> "⬆  ПЕРЕМЕЩАЕТСЯ  ⬇\\n${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
-                        isFocusedRow -> "➤  ВЫБРАНО\\n${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
+                        isMoving -> "⬆  ПЕРЕМЕЩАЕТСЯ  ⬇\n${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
+                        isFocusedRow -> "➤  ВЫБРАНО\n${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
                         else -> "     ${index + 1}. [ПЛЕЙЛИСТ ${channel.slot}] ${channel.channel.name}"
                     }
                     textSize = if (isMoving) 17f else 16f
