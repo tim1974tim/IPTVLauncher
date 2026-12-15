@@ -913,7 +913,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().remove("restored_from_backup").apply()
                 val cache = playlistCacheFile()
                 thread(name = "restored-playlist-cache") {
-                    val parsed = runCatching { M3uParser.parse(cache.readText()) }.getOrDefault(emptyList())
+                    val parsed = runCatching { parsePlaylistForSlot(cache.readText(), activePlaylistSlot) }.getOrDefault(emptyList())
                     runOnUiThread {
                         if (parsed.isNotEmpty()) {
                             allPlaylistChannels = parsed
@@ -932,7 +932,7 @@ class MainActivity : AppCompatActivity() {
                 val cache = playlistCacheFile()
                 if (cache.exists() && cache.length() > 0L) {
                     thread(name = "playlist-cache") {
-                        val parsed = runCatching { M3uParser.parse(cache.readText()) }.getOrDefault(emptyList())
+                        val parsed = runCatching { parsePlaylistForSlot(cache.readText(), activePlaylistSlot) }.getOrDefault(emptyList())
                         runOnUiThread {
                             if (parsed.isNotEmpty()) {
                                 allPlaylistChannels = parsed
@@ -1234,7 +1234,7 @@ class MainActivity : AppCompatActivity() {
                 val data = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                 runOnUiThread {
                     if (!data.isNullOrBlank()) {
-                        val parsed = M3uParser.parse(data)
+                        val parsed = parsePlaylistForSlot(data, activePlaylistSlot)
                         allPlaylistChannels = parsed
                         val hidden = prefs.getStringSet("hidden_groups_${activePlaylistSlot}", if (activePlaylistSlot == 1) prefs.getStringSet("hidden_groups", emptySet()) else emptySet()) ?: emptySet()
                         val visible = parsed.filter { it.group !in hidden }
@@ -1270,14 +1270,17 @@ class MainActivity : AppCompatActivity() {
                     .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
                     .callTimeout(300, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
-                val data = client.newCall(Request.Builder().url(parsedUrl)
-                    .header("User-Agent", "IPTVLauncher/1.0").build()).execute().use { response ->
+                val slotHeaders = slotDefaultHeaders(downloadSlot)
+                val downloadRequest = Request.Builder().url(parsedUrl)
+                    .header("User-Agent", slotHeaders["User-Agent"] ?: "IPTVLauncher/1.0")
+                slotHeaders["Referer"]?.let { downloadRequest.header("Referer", it) }
+                val data = client.newCall(downloadRequest.build()).execute().use { response ->
                     if (!response.isSuccessful) throw java.io.IOException("HTTP ${response.code}")
                     val body = response.body ?: throw java.io.IOException("Пустой ответ сервера")
                     if (body.contentLength() > 30L * 1024L * 1024L) throw java.io.IOException("Плейлист больше 30 МБ")
                     body.string()
                 }
-                val parsed = M3uParser.parse(data)
+                val parsed = parsePlaylistForSlot(data, downloadSlot)
                 runCatching { playlistCacheFile(downloadSlot).writeText(data) }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1305,7 +1308,7 @@ class MainActivity : AppCompatActivity() {
         runCatching { playlistCacheFile().writeText(data) }
         prefs.edit().putBoolean("restored_local_playlist", false).apply()
         thread(name = "playlist-parse") {
-            val parsed = M3uParser.parse(data)
+            val parsed = parsePlaylistForSlot(data, activePlaylistSlot)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (parsed.isEmpty()) toast("В плейлисте не найдены каналы")
@@ -3051,6 +3054,22 @@ class MainActivity : AppCompatActivity() {
         .mapNotNull { it.substringAfter('\u001F', "").takeIf(String::isNotBlank) }
         .toMutableSet()
 
+    /** User-Agent и Referer, заданные для плейлиста в его настройках (необязательные). */
+    private fun slotDefaultHeaders(slot: Int): Map<String, String> {
+        val headers = LinkedHashMap<String, String>()
+        prefs.getString("playlist_${slot}_user_agent", "")?.trim()?.takeIf { it.isNotEmpty() }?.let { headers["User-Agent"] = it }
+        prefs.getString("playlist_${slot}_referer", "")?.trim()?.takeIf { it.isNotEmpty() }?.let { headers["Referer"] = it }
+        return headers
+    }
+
+    /** Разбор плейлиста слота: заголовки плейлиста подставляются каналам, у которых свои заголовки приоритетнее. */
+    private fun parsePlaylistForSlot(text: String, slot: Int): List<TvChannel> {
+        val parsed = M3uParser.parse(text)
+        val defaults = slotDefaultHeaders(slot)
+        if (defaults.isEmpty()) return parsed
+        return parsed.map { it.copy(headers = defaults + it.headers) }
+    }
+
     /** Отдельный кэш M3U для каждого слота; старый общий файл переносится в активный слот один раз. */
     private fun playlistCacheFile(slot: Int = activePlaylistSlot): java.io.File {
         val file = java.io.File(filesDir, "playlist_cache_$slot.m3u")
@@ -3070,7 +3089,7 @@ class MainActivity : AppCompatActivity() {
         if (!file.exists() || file.length() == 0L) return emptyList()
         val memo = slotChannelMemo[slot]
         if (memo != null && memo.first == file.lastModified() && memo.second == file.length()) return memo.third
-        val parsed = runCatching { M3uParser.parse(file.readText()) }.getOrDefault(emptyList())
+        val parsed = runCatching { parsePlaylistForSlot(file.readText(), slot) }.getOrDefault(emptyList())
         slotChannelMemo[slot] = Triple(file.lastModified(), file.length(), parsed)
         return parsed
     }
@@ -3918,56 +3937,76 @@ class MainActivity : AppCompatActivity() {
             id = View.generateViewId()
             hint = "Ссылка EPG XMLTV (необязательно)"
             setSingleLine(true)
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
             isFocusable = true
             isFocusableInTouchMode = true
             setText(prefs.getString("playlist_${slot}_epg", ""))
         }
+        val userAgent = EditText(this).apply {
+            id = View.generateViewId()
+            hint = "User-Agent для потоков (необязательно)"
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setText(prefs.getString("playlist_${slot}_user_agent", ""))
+        }
+        val referer = EditText(this).apply {
+            id = View.generateViewId()
+            hint = "Referer для потоков (необязательно)"
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setText(prefs.getString("playlist_${slot}_referer", ""))
+        }
 
-        // На Android TV задаём явный маршрут фокуса для D-pad,
-        // чтобы переход вниз не перескакивал через поле EPG.
-        url.nextFocusDownId = epg.id
-        epg.nextFocusUpId = url.id
-        url.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                if (event.action == KeyEvent.ACTION_DOWN) epg.requestFocus()
+        // На Android TV задаём явный маршрут фокуса для D-pad: ссылка → EPG → User-Agent → Referer.
+        // На крайних полях стрелка не перехватывается, чтобы фокус мог перейти к кнопкам диалога.
+        val fieldOrder = listOf(url, epg, userAgent, referer)
+        fieldOrder.forEachIndexed { position, field ->
+            field.setOnKeyListener { _, keyCode, event ->
+                val target = when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_DOWN -> fieldOrder.getOrNull(position + 1)
+                    KeyEvent.KEYCODE_DPAD_UP -> fieldOrder.getOrNull(position - 1)
+                    else -> return@setOnKeyListener false
+                } ?: return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_DOWN) target.requestFocus()
                 true
-            } else false
-        }
-        epg.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-                if (event.action == KeyEvent.ACTION_DOWN) url.requestFocus()
-                true
-            } else false
-        }
-        url.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_NEXT) {
-                epg.requestFocus()
-                true
-            } else false
+            }
+            if (position < fieldOrder.lastIndex) {
+                field.setOnEditorActionListener { _, actionId, _ ->
+                    if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_NEXT) {
+                        fieldOrder[position + 1].requestFocus()
+                        true
+                    } else false
+                }
+            }
         }
 
         val fields = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(8))
-            addView(url, LinearLayout.LayoutParams(-1, dp(56)))
-            addView(epg, LinearLayout.LayoutParams(-1, dp(56)))
+            fieldOrder.forEach { addView(it, LinearLayout.LayoutParams(-1, dp(56))) }
         }
         val editorDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Настройка плейлиста $slot")
-            .setView(fields)
+            .setView(ScrollView(this).apply { addView(fields) })
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Сохранить") { _, _ ->
                 val address = url.text.toString().trim()
                 val epgAddress = epg.text.toString().trim()
                 prefs.edit().putString("playlist_${slot}_url", address)
-                    .putString("playlist_${slot}_epg", epgAddress).apply()
+                    .putString("playlist_${slot}_epg", epgAddress)
+                    .putString("playlist_${slot}_user_agent", userAgent.text.toString().trim())
+                    .putString("playlist_${slot}_referer", referer.text.toString().trim()).apply()
+                slotChannelMemo.remove(slot)
                 if (address.startsWith("http://") || address.startsWith("https://")) {
                     activePlaylistSlot = slot
                     prefs.edit().putInt("active_playlist_slot", slot)
                         .putString("playlist_url", address).putString("epg_url", epgAddress).apply()
                     fetchPlaylist(address, 0, false)
-                } else toast("Адрес плейлиста сохранён")
+                } else toast("Настройки плейлиста сохранены; заголовки применятся после его обновления")
             }
             .create()
         editorDialog.setOnShowListener {
