@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.iptvlauncher"
         minSdk = 23
         targetSdk = 30
-        versionCode = 68
-        versionName = "1.2.36"
+        versionCode = 69
+        versionName = "1.2.37"
     }
 
     compileOptions {

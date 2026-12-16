@@ -164,6 +164,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var playbackBar: LinearLayout
     private val statusHandler = Handler(Looper.getMainLooper())
     private var okLongPressTriggered = false
+    // Ввод номера канала цифрами пульта (в том числе пришедшими по HDMI-CEC), CH+/CH−, «предыдущий канал».
+    private val numberBuffer = StringBuilder()
+    private var numberOverlay: TextView? = null
+    private var previousChannelUrl: String? = null
+    private val commitNumberRunnable = Runnable { commitChannelNumber() }
+    private var lastEpgCheckWall = 0L
     private val longOkRunnable = Runnable { if (!browserVisible && channels.isNotEmpty()) { okLongPressTriggered = true; showAppearanceSettings() } }
     private val statusBarColors = listOf(
         0xFF000000.toInt(), // Чёрный — исходный цвет #000000
@@ -1471,6 +1477,9 @@ class MainActivity : AppCompatActivity() {
         statusHandler.removeCallbacks(bufferingWatchdogRunnable)
         endedRetryChannelIndex = index
         logEvent("Запрос воспроизведения канала: ${channels[index].name}")
+        channels.getOrNull(selectedChannel)?.url?.let { oldUrl ->
+            if (oldUrl != channels[index].url) previousChannelUrl = oldUrl
+        }
         selectedChannel = index
         groupIndex = groups.indexOf(channels[index].group).coerceAtLeast(0)
         prefs.edit().putInt("last_channel", index).apply()
@@ -2533,8 +2542,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun changeGroup(direction: Int) {
         if (groups.isEmpty()) return
+        val urlBefore = channels.getOrNull(selectedChannel)?.url
         groupIndex = (groupIndex + direction).coerceIn(0, groups.lastIndex)
         selectFirstChannelInGroup()
+        val urlAfter = channels.getOrNull(selectedChannel)?.url
+        if (urlBefore != null && urlBefore != urlAfter) previousChannelUrl = urlBefore
         playChannel(selectedChannel)
     }
 
@@ -2719,6 +2731,45 @@ class MainActivity : AppCompatActivity() {
                 logEvent("ЗАДЕРЖКА КЛАВИШИ: ${KeyEvent.keyCodeToString(event.keyCode)}; ожидание=${keyLagMs} мс; браузер=${browserVisible}; EPG загружается=${epgLoading}")
             }
         }
+        val rawKey = event.keyCode
+        // Диагностика: какие клавиши реально приходят. Устройство «нет (виртуальное/CEC)» обычно значит HDMI-CEC.
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && shouldLogKey(rawKey)) {
+            val device = event.device
+            logEvent("КЛАВИША: ${KeyEvent.keyCodeToString(rawKey)}; устройство=${device?.name ?: "нет (виртуальное/CEC)"}; " +
+                "id=${event.deviceId}; источник=0x${Integer.toHexString(event.source)}; обработка=${keyHandlingNote(rawKey)}")
+        }
+        // Номер канала цифрами: число в текущей категории совпадает с «Канал N из M» в статус-баре.
+        val digit = digitOfKey(rawKey)
+        if (digit >= 0 && numberEntryAllowed()) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) onChannelDigit(digit)
+            return true
+        }
+        if (numberBuffer.isNotEmpty()) {
+            if (rawKey == KeyEvent.KEYCODE_DPAD_CENTER || rawKey == KeyEvent.KEYCODE_ENTER) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) commitChannelNumber()
+                return true
+            }
+            if (rawKey == KeyEvent.KEYCODE_BACK || rawKey == KeyEvent.KEYCODE_ESCAPE) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) cancelChannelNumber()
+                return true
+            }
+        }
+        if (numberEntryAllowed()) {
+            when (rawKey) {
+                KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) changeChannelInGroup(1)
+                    return true
+                }
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) changeChannelInGroup(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_LAST_CHANNEL -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) goToPreviousChannel()
+                    return true
+                }
+            }
+        }
         // На некоторых прошивках Android TV возврата volume key в super недостаточно.
         // Напрямую изменяем системную громкость STREAM_MUSIC, как это делают видеоплееры,
         // и показываем штатный индикатор громкости Android.
@@ -2878,6 +2929,114 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun digitOfKey(keyCode: Int): Int = when (keyCode) {
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
+        in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> keyCode - KeyEvent.KEYCODE_NUMPAD_0
+        else -> -1
+    }
+
+    /** Цифры и CH± обрабатываются только при просмотре: не в списке каналов и не на экранах настройки. */
+    private fun numberEntryAllowed(): Boolean =
+        channels.isNotEmpty() && !browserVisible && setupWrapper == null && optionsWrapper == null
+
+    /** Частые навигационные клавиши в журнал не пишем, чтобы не засорять его. */
+    private fun shouldLogKey(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
+        KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B,
+        KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> false
+        else -> true
+    }
+
+    private fun keyHandlingNote(keyCode: Int): String = when {
+        digitOfKey(keyCode) >= 0 -> "ввод номера канала"
+        keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN -> "переключение канала"
+        keyCode == KeyEvent.KEYCODE_LAST_CHANNEL -> "предыдущий канал"
+        else -> "действие не назначено"
+    }
+
+    private fun showNumberOverlay(text: String) {
+        val existing = numberOverlay
+        val overlay: TextView = if (existing != null && existing.parent === root) existing else {
+            TextView(this).apply {
+                textSize = 32f
+                setTextColor(0xFFFFFFFF.toInt())
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(22), dp(12), dp(22), dp(12))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0xCC000000.toInt())
+                    cornerRadius = dp(10).toFloat()
+                }
+            }.also { view ->
+                root.addView(view, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(36)
+                    rightMargin = dp(48)
+                })
+                numberOverlay = view
+            }
+        }
+        overlay.text = text
+        overlay.visibility = View.VISIBLE
+        overlay.bringToFront()
+    }
+
+    private fun hideNumberOverlay() {
+        numberOverlay?.visibility = View.GONE
+    }
+
+    private fun onChannelDigit(digit: Int) {
+        val category = groups.getOrNull(groupIndex) ?: return
+        val indices = channelIndicesByGroup[category].orEmpty()
+        if (indices.isEmpty()) return
+        val maxDigits = indices.size.toString().length.coerceIn(1, 4)
+        numberBuffer.append(digit)
+        val typed = numberBuffer.toString()
+        val number = typed.toIntOrNull() ?: 0
+        val preview = when {
+            number == 0 -> "предыдущий канал"
+            number in 1..indices.size -> channels[indices[number - 1]].name
+            else -> "нет такого канала"
+        }
+        showNumberOverlay("$typed  ·  $preview")
+        statusHandler.removeCallbacks(commitNumberRunnable)
+        // Число нужной длины переключается сразу, иначе ждём следующую цифру 2 секунды или нажатия OK.
+        if (typed.length >= maxDigits) commitChannelNumber() else statusHandler.postDelayed(commitNumberRunnable, 2000L)
+    }
+
+    private fun commitChannelNumber() {
+        statusHandler.removeCallbacks(commitNumberRunnable)
+        val typed = numberBuffer.toString()
+        numberBuffer.setLength(0)
+        hideNumberOverlay()
+        val number = typed.toIntOrNull() ?: return
+        if (number == 0) { goToPreviousChannel(); return }
+        val category = groups.getOrNull(groupIndex) ?: return
+        val target = channelIndicesByGroup[category].orEmpty().getOrNull(number - 1)
+        if (target == null) {
+            toast("Нет канала $number в категории «$category»")
+            return
+        }
+        logEvent("Переключение по номеру: $number; категория=$category; канал=${channels[target].name}")
+        playChannel(target)
+    }
+
+    private fun cancelChannelNumber() {
+        statusHandler.removeCallbacks(commitNumberRunnable)
+        numberBuffer.setLength(0)
+        hideNumberOverlay()
+    }
+
+    private fun goToPreviousChannel() {
+        val url = previousChannelUrl
+        val index = if (url == null) -1 else channels.indexOfFirst { it.url == url }
+        if (index < 0) {
+            toast("Предыдущего канала пока нет")
+            return
+        }
+        logEvent("Предыдущий канал: ${channels[index].name}")
+        playChannel(index)
+    }
+
     private fun statusAtTop() = prefs.getBoolean("status_top", false)
     private fun statusSizeScale() = when (prefs.getString("status_size", "large")) { "medium" -> 0.8f; "small" -> 0.5f; else -> 1f }
     private fun statusAlpha() = prefs.getInt("status_alpha", 85).coerceIn(20, 100)
@@ -2924,6 +3083,12 @@ class MainActivity : AppCompatActivity() {
     private val epgStaleCheckRunnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
+            val nowWall = System.currentTimeMillis()
+            if (lastEpgCheckWall > 0L) {
+                val gapMinutes = (nowWall - lastEpgCheckWall) / 60_000L
+                if (gapMinutes >= 45L) logEvent("ПАУЗА: с прошлой плановой проверки прошло $gapMinutes мин (ожидалось около 30) — устройство спало или процесс был заморожен")
+            }
+            lastEpgCheckWall = nowWall
             val url = prefs.getString("epg_url", "")?.trim().orEmpty()
             if (url.startsWith("http", ignoreCase = true) && channels.isNotEmpty() &&
                 !epgLoading && !epgRequestInProgress && !epgBatchInProgress && isEpgStale(url)) {
@@ -3872,6 +4037,8 @@ class MainActivity : AppCompatActivity() {
                     "Во время просмотра:\n" +
                     "• Вверх / Вниз — переключение каналов.\n" +
                     "• Влево / Вправо — смена категории.\n" +
+                    "• Цифры пульта — номер канала в категории («Канал N из M»): 2 секунды или OK; 0 — предыдущий канал.\n" +
+                    "• CH+ / CH− и «предыдущий канал» — если пульт их передаёт.\n" +
                     "• OK (удерживать 3 секунды) — настройки.\n" +
                     "• BACK — список каналов, если включена соответствующая галочка; если выключена — показать статус-бар на 3 секунды.\n\n" +
                     "В списке каналов:\n" +
