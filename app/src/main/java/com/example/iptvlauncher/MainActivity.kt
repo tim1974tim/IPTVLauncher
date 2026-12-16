@@ -221,6 +221,8 @@ class MainActivity : AppCompatActivity() {
     private var endedRetryCount = 0
     // Автовосстановление потока: сетевые сбои и зависшая буферизация.
     private var recoveryCount = 0
+    // Не даём watchdog повторно показывать бесконечную загрузку после исчерпания попыток.
+    private var bufferingTimedOut = false
     // Заголовки (User-Agent, Referer…) текущего канала: подставляются во все HTTP-запросы потока.
     @Volatile private var currentStreamHeaders: Map<String, String> = emptyMap()
     // Каналы, отмеченные проверкой как неотвечающие (по адресу), для активного плейлиста.
@@ -241,7 +243,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private val bufferingWatchdogRunnable = Runnable {
-        if (isFinishing || channels.isEmpty() || !::player.isInitialized) return@Runnable
+        if (isFinishing || bufferingTimedOut || channels.isEmpty() || !::player.isInitialized) return@Runnable
         if (player.playbackState == androidx.media3.common.Player.STATE_BUFFERING && player.playWhenReady) {
             if (recoveryCount < 3) {
                 recoveryCount++
@@ -249,9 +251,29 @@ class MainActivity : AppCompatActivity() {
                 restartCurrentStream("watchdog")
             } else {
                 logEvent("WATCHDOG: попытки автоперезапуска исчерпаны; канал=${channels.getOrNull(selectedChannel)?.name}")
-                Toast.makeText(this, "Поток не отвечает. Перезагрузите канал", Toast.LENGTH_LONG).show()
+                finishBufferingFailure("watchdog: исчерпаны 3 перезапуска")
             }
         }
+    }
+
+    /** Завершает бесконечную загрузку: останавливает зависший запрос и скрывает баннер по таймеру. */
+    private fun finishBufferingFailure(reason: String) {
+        if (bufferingTimedOut || isFinishing) return
+        bufferingTimedOut = true
+        isChannelBuffering = false
+        bufferingStartedAt = 0L
+        networkProblemUntil = android.os.SystemClock.elapsedRealtime() + 20_000L
+        statusHandler.removeCallbacks(bufferingWatchdogRunnable)
+        statusHandler.removeCallbacks(networkIndicatorRunnable)
+        statusHandler.removeCallbacks(hideStatusRunnable)
+        logEvent("Загрузка канала завершена по тайм-ауту: $reason; канал=${channels.getOrNull(selectedChannel)?.name}")
+        if (::player.isInitialized) player.stop()
+        if (::playbackBar.isInitialized && channels.isNotEmpty() && !browserVisible) {
+            updatePlaybackBar()
+            playbackBar.visibility = View.VISIBLE
+            statusHandler.postDelayed(hideStatusRunnable, statusBarDurationMs())
+        }
+        Toast.makeText(this, "Поток не отвечает. Попробуйте переключить канал", Toast.LENGTH_LONG).show()
     }
 
     private fun restartCurrentStream(reason: String) {
@@ -817,11 +839,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 logEvent("Состояние плеера: $stateName; канал: ${channels.getOrNull(selectedChannel)?.name ?: "не выбран"}")
                 if (playbackState == androidx.media3.common.Player.STATE_BUFFERING) {
-                    if (bufferingStartedAt == 0L) bufferingStartedAt = android.os.SystemClock.elapsedRealtime()
-                    statusHandler.removeCallbacks(bufferingWatchdogRunnable)
-                    statusHandler.postDelayed(bufferingWatchdogRunnable, 25_000L)
-                    statusHandler.removeCallbacks(networkIndicatorRunnable)
-                    statusHandler.postDelayed(networkIndicatorRunnable, 2_000L)
+                    if (!bufferingTimedOut) {
+                        if (bufferingStartedAt == 0L) bufferingStartedAt = android.os.SystemClock.elapsedRealtime()
+                        statusHandler.removeCallbacks(bufferingWatchdogRunnable)
+                        statusHandler.postDelayed(bufferingWatchdogRunnable, 25_000L)
+                        statusHandler.removeCallbacks(networkIndicatorRunnable)
+                        statusHandler.postDelayed(networkIndicatorRunnable, 2_000L)
+                    }
                 } else {
                     statusHandler.removeCallbacks(bufferingWatchdogRunnable)
                     statusHandler.removeCallbacks(networkIndicatorRunnable)
@@ -838,6 +862,7 @@ class MainActivity : AppCompatActivity() {
                 if (playbackState == androidx.media3.common.Player.STATE_READY) {
                     endedRetryCount = 0
                     recoveryCount = 0
+                    bufferingTimedOut = false
                     channels.getOrNull(selectedChannel)?.url?.let { readyUrl ->
                         if (readyUrl in deadUrls) {
                             deadUrls = deadUrls - readyUrl
@@ -1494,6 +1519,8 @@ class MainActivity : AppCompatActivity() {
         endedDialogShown = false
         endedRetryCount = 0
         recoveryCount = 0
+        bufferingTimedOut = false
+        bufferingStartedAt = 0L
         statusHandler.removeCallbacks(bufferingWatchdogRunnable)
         endedRetryChannelIndex = index
         logEvent("Запрос воспроизведения канала: ${channels[index].name}")
@@ -1620,6 +1647,7 @@ class MainActivity : AppCompatActivity() {
         })
         val programme = findCurrentAndNext(channel)?.first
         val programmeText = when {
+            bufferingTimedOut -> "Поток не отвечает"
             isChannelBuffering -> "Загрузка канала…"
             epgLoading -> "${epgProgressText.ifBlank { "Загрузка телепрограммы" }}"
             programme != null -> "${programme.title}  ${programme.timeRange()}"
@@ -1632,7 +1660,7 @@ class MainActivity : AppCompatActivity() {
         row.addView(details, LinearLayout.LayoutParams(0, dp((132 * statusSizeScale()).toInt()), 1f))
         playbackBar.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        if (isChannelBuffering || epgLoading) {
+        if ((isChannelBuffering && !bufferingTimedOut) || epgLoading) {
             val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 100
                 progress = epgProgress.coerceIn(0, 100)
