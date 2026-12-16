@@ -194,6 +194,7 @@ IPTV Launcher распространяется под **GNU GPL-3.0**. См. ф�
 - Принудительное обновление записывает в журнал статистику совпадений по каждому каналу каждого плейлиста и выводит число каналов с найденной программой.
 
 
-## Версия 1.2.40
-- Исправлено бесконечное отображение баннера при зависшей загрузке канала: после трёх автоматических перезапусков поток останавливается, показывается сообщение об ошибке, баннер скрывается согласно выбранной длительности (3/5/7 секунд).
-- Текущие параметры буферизации и аудиодекодер FFmpeg не изменялись.
+## Version 1.2.40
+- Fixed playback banner staying visible after video has already started: the first rendered frame clears stale buffering state and restarts the configured 3/5/7 second hide timer.
+- The hide timer also treats Media3 STATE_READY as authoritative if the buffering flag is stale.
+- No stream restart is triggered by this banner fix.
