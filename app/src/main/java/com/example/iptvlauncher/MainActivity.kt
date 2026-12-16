@@ -228,6 +228,18 @@ class MainActivity : AppCompatActivity() {
     private var channelCheckRunning = false
     private val slotChannelMemo = HashMap<Int, Triple<Long, Long, List<TvChannel>>>()
     private var bufferingStartedAt = 0L
+    // Короткая история буферизаций для оценки качества потока за последнюю минуту.
+    private val recentBufferingEvents = mutableListOf<Pair<Long, Long>>() // время завершения, длительность
+    private var networkProblemUntil = 0L
+    private val networkIndicatorRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || !::player.isInitialized) return
+            if (player.playbackState == androidx.media3.common.Player.STATE_BUFFERING && player.playWhenReady) {
+                if (::playbackBar.isInitialized && !browserVisible && channels.isNotEmpty()) updatePlaybackBar()
+                statusHandler.postDelayed(this, 2_000L)
+            }
+        }
+    }
     private val bufferingWatchdogRunnable = Runnable {
         if (isFinishing || channels.isEmpty() || !::player.isInitialized) return@Runnable
         if (player.playbackState == androidx.media3.common.Player.STATE_BUFFERING && player.playWhenReady) {
@@ -808,12 +820,19 @@ class MainActivity : AppCompatActivity() {
                     if (bufferingStartedAt == 0L) bufferingStartedAt = android.os.SystemClock.elapsedRealtime()
                     statusHandler.removeCallbacks(bufferingWatchdogRunnable)
                     statusHandler.postDelayed(bufferingWatchdogRunnable, 25_000L)
+                    statusHandler.removeCallbacks(networkIndicatorRunnable)
+                    statusHandler.postDelayed(networkIndicatorRunnable, 2_000L)
                 } else {
                     statusHandler.removeCallbacks(bufferingWatchdogRunnable)
+                    statusHandler.removeCallbacks(networkIndicatorRunnable)
                     if (bufferingStartedAt != 0L) {
-                        val bufferingMs = android.os.SystemClock.elapsedRealtime() - bufferingStartedAt
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val bufferingMs = now - bufferingStartedAt
                         bufferingStartedAt = 0L
-                        if (bufferingMs >= 1500L) logEvent("БУФЕРИЗАЦИЯ ЗАВЕРШЕНА: ${bufferingMs} мс; новое состояние=$stateName")
+                        if (bufferingMs >= 1500L) {
+                            recentBufferingEvents.add(now to bufferingMs)
+                            logEvent("БУФЕРИЗАЦИЯ ЗАВЕРШЕНА: ${bufferingMs} мс; новое состояние=$stateName")
+                        }
                     }
                 }
                 if (playbackState == androidx.media3.common.Player.STATE_READY) {
@@ -861,6 +880,7 @@ class MainActivity : AppCompatActivity() {
                     androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> true
                     else -> httpCode != null && (httpCode >= 500 || httpCode == 408 || httpCode == 429 || httpCode == 404)
                 }
+                if (transient) networkProblemUntil = android.os.SystemClock.elapsedRealtime() + 20_000L
                 val willRetry = transient && recoveryCount < 3 && channels.indices.contains(selectedChannel)
                 if (willRetry) {
                     recoveryCount++
@@ -1526,6 +1546,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 0 — нормально; 1 — нестабильный поток; 2 — выраженные проблемы соединения. */
+    private fun networkWarningLevel(): Int {
+        val now = android.os.SystemClock.elapsedRealtime()
+        recentBufferingEvents.removeAll { now - it.first > 60_000L }
+        val recentBufferedMs = recentBufferingEvents.sumOf { it.second }
+        val currentBufferingMs = if (bufferingStartedAt != 0L) now - bufferingStartedAt else 0L
+        if (now < networkProblemUntil || currentBufferingMs >= 12_000L || recentBufferedMs >= 12_000L) return 2
+        if (currentBufferingMs >= 6_000L || recentBufferedMs >= 4_000L || recentBufferingEvents.size >= 3) return 1
+        return 0
+    }
+
     private fun updatePlaybackBar() {
         if (channels.isEmpty()) return
         playbackBar.removeAllViews()
@@ -1548,6 +1579,14 @@ class MainActivity : AppCompatActivity() {
         categoryColumn.addView(statusText("Канал ${position + 1} из ${inGroup.size}", 24f * statusSizeScale()).apply {
             setTextColor(0xFFB8C0CC.toInt())
         })
+        val warningLevel = networkWarningLevel()
+        if (warningLevel > 0) {
+            val warningText = if (warningLevel >= 2) "Проблемы с интернетом" else "Низкая скорость интернета"
+            categoryColumn.addView(statusText("● $warningText", 15f * statusSizeScale()).apply {
+                setTextColor(if (warningLevel >= 2) 0xFFFF5B55.toInt() else 0xFFFFC04D.toInt())
+                maxLines = 1
+            })
+        }
         row.addView(categoryColumn, LinearLayout.LayoutParams(dp(250), -1))
 
         if (!channel.logo.isNullOrBlank()) {
