@@ -2756,12 +2756,13 @@ class MainActivity : AppCompatActivity() {
         }
         if (numberEntryAllowed()) {
             when (rawKey) {
-                KeyEvent.KEYCODE_CHANNEL_UP -> {
-                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) changeChannelInGroup(1)
+                // На многих Bluetooth-пультах CH+ / CH− передаются как PageUp / PageDown.
+                KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) changeChannelInGroup(channelKeyStep(1))
                     return true
                 }
-                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
-                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) changeChannelInGroup(-1)
+                KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) changeChannelInGroup(channelKeyStep(-1))
                     return true
                 }
                 KeyEvent.KEYCODE_LAST_CHANNEL -> {
@@ -2929,6 +2930,9 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    /** CH+ переключает на следующий канал; в настройках направление можно инвертировать. */
+    private fun channelKeyStep(step: Int): Int = if (prefs.getBoolean("invert_channel_keys", false)) -step else step
+
     private fun digitOfKey(keyCode: Int): Int = when (keyCode) {
         in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
         in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> keyCode - KeyEvent.KEYCODE_NUMPAD_0
@@ -2950,7 +2954,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun keyHandlingNote(keyCode: Int): String = when {
         digitOfKey(keyCode) >= 0 -> "ввод номера канала"
-        keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN -> "переключение канала"
+        keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN ||
+            keyCode == KeyEvent.KEYCODE_PAGE_UP || keyCode == KeyEvent.KEYCODE_PAGE_DOWN -> "переключение канала (CH+/CH−)"
         keyCode == KeyEvent.KEYCODE_LAST_CHANNEL -> "предыдущий канал"
         else -> "действие не назначено"
     }
@@ -4003,6 +4008,11 @@ class MainActivity : AppCompatActivity() {
             showEpgDiagnostics()
         }
         settingButton("Состояние EPG по плейлистам") { showEpgSlotStatus() }
+        settingButton("Кнопки CH+/CH−: " + if (prefs.getBoolean("invert_channel_keys", false)) "обратное направление" else "обычное направление") {
+            val inverted = !prefs.getBoolean("invert_channel_keys", false)
+            prefs.edit().putBoolean("invert_channel_keys", inverted).apply()
+            toast(if (inverted) "CH+ / PageUp теперь переключает на предыдущий канал" else "CH+ / PageUp переключает на следующий канал")
+        }
         settingButton("Проверка каналов (найти нерабочие)") { showChannelCheckMenu() }
         settingButton("Выбор категорий плейлиста") {
             val source = allPlaylistChannels.ifEmpty { channels.toList() }
@@ -4038,7 +4048,7 @@ class MainActivity : AppCompatActivity() {
                     "• Вверх / Вниз — переключение каналов.\n" +
                     "• Влево / Вправо — смена категории.\n" +
                     "• Цифры пульта — номер канала в категории («Канал N из M»): 2 секунды или OK; 0 — предыдущий канал.\n" +
-                    "• CH+ / CH− и «предыдущий канал» — если пульт их передаёт.\n" +
+                    "• CH+ / CH− (на Bluetooth-пультах это PageUp / PageDown) и «предыдущий канал» — если пульт их передаёт.\n" +
                     "• OK (удерживать 3 секунды) — настройки.\n" +
                     "• BACK — список каналов, если включена соответствующая галочка; если выключена — показать статус-бар на 3 секунды.\n\n" +
                     "В списке каналов:\n" +
