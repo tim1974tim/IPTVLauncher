@@ -170,6 +170,8 @@ class MainActivity : AppCompatActivity() {
     private var previousChannelUrl: String? = null
     private val commitNumberRunnable = Runnable { commitChannelNumber() }
     private var lastEpgCheckWall = 0L
+    // Усиление звука (дБ): общее для всех каналов + добавка канала; см. AudioGain.kt.
+    private val gainProcessor = GainAudioProcessor()
     private val longOkRunnable = Runnable { if (!browserVisible && channels.isNotEmpty()) { okLongPressTriggered = true; showAppearanceSettings() } }
     private val statusBarColors = listOf(
         0xFF000000.toInt(), // Чёрный — исходный цвет #000000
@@ -547,7 +549,7 @@ class MainActivity : AppCompatActivity() {
                     .setAudioCapabilities(audioCapabilities)
                     // Прозрачный PCM-процессор: копирует данные без преобразования,
                     // одновременно считает ненулевые сэмплы и пиковый уровень после декодера.
-                    .setAudioProcessors(arrayOf(PcmDiagnosticsAudioProcessor { line -> logEvent(line) }))
+                    .setAudioProcessors(arrayOf(gainProcessor, PcmDiagnosticsAudioProcessor { line -> logEvent(line) }))
                     .build()
             }
         }.setEnableDecoderFallback(decoderMode == 5)
@@ -1521,6 +1523,7 @@ class MainActivity : AppCompatActivity() {
             if (oldUrl != channels[index].url) previousChannelUrl = oldUrl
         }
         selectedChannel = index
+        applyAudioGain()
         groupIndex = groups.indexOf(channels[index].group).coerceAtLeast(0)
         prefs.edit().putInt("last_channel", index).apply()
         saveLastChannelIdentity()
@@ -2989,6 +2992,11 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    /** Усиление звука текущего канала: общее значение плюс добавка канала. */
+    private fun applyAudioGain() {
+        gainProcessor.setGainDb(AudioGainSettings.effective(prefs, channels.getOrNull(selectedChannel)?.url))
+    }
+
     /** CH+ переключает на следующий канал; в настройках направление можно инвертировать. */
     private fun channelKeyStep(step: Int): Int = if (prefs.getBoolean("invert_channel_keys", false)) -step else step
 
@@ -4067,6 +4075,30 @@ class MainActivity : AppCompatActivity() {
             showEpgDiagnostics()
         }
         settingButton("Состояние EPG по плейлистам") { showEpgSlotStatus() }
+        settingButton("Усиление звука (все каналы): " + AudioGainSettings.format(AudioGainSettings.global(prefs))) {
+            AudioGainSettings.showPicker(this, "Усиление звука для всех каналов",
+                AudioGainSettings.GLOBAL_OPTIONS, AudioGainSettings.global(prefs)) { db ->
+                prefs.edit().putInt("audio_gain_db", db).apply()
+                applyAudioGain()
+                logEvent("ЗВУК: общее усиление ${AudioGainSettings.format(db)}")
+                toast("Усиление для всех каналов: ${AudioGainSettings.format(db)}")
+            }
+        }
+        settingButton("Усиление звука (этот канал): " +
+            AudioGainSettings.format(AudioGainSettings.channel(prefs, channels.getOrNull(selectedChannel)?.url))) {
+            val gainUrl = channels.getOrNull(selectedChannel)?.url
+            if (gainUrl == null) {
+                toast("Сначала выберите канал")
+            } else {
+                AudioGainSettings.showPicker(this, "Усиление звука для этого канала",
+                    AudioGainSettings.CHANNEL_OPTIONS, AudioGainSettings.channel(prefs, gainUrl)) { db ->
+                    AudioGainSettings.setChannel(prefs, gainUrl, db)
+                    applyAudioGain()
+                    logEvent("ЗВУК: усиление канала ${channels.getOrNull(selectedChannel)?.name}: ${AudioGainSettings.format(db)}")
+                    toast("Усиление этого канала: ${AudioGainSettings.format(db)}")
+                }
+            }
+        }
         settingButton("Кнопки CH+/CH−: " + if (prefs.getBoolean("invert_channel_keys", false)) "обратное направление" else "обычное направление") {
             val inverted = !prefs.getBoolean("invert_channel_keys", false)
             prefs.edit().putBoolean("invert_channel_keys", inverted).apply()
@@ -4229,6 +4261,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Настройка плейлиста $slot")
             .setView(ScrollView(this).apply { addView(fields) })
             .setNegativeButton("Отмена", null)
+            .setNeutralButton("С телефона", null)
             .setPositiveButton("Сохранить") { _, _ ->
                 val address = url.text.toString().trim()
                 val epgAddress = epg.text.toString().trim()
@@ -4247,6 +4280,16 @@ class MainActivity : AppCompatActivity() {
             .create()
         editorDialog.setOnShowListener {
             url.requestFocus()
+            // Кнопка «С телефона» не закрывает редактор: показывает QR-код, данные подставляются в поля.
+            editorDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                PhoneInput.showDialog(this, slot) { fields ->
+                    fields["url"]?.let { url.setText(it) }
+                    fields["epg"]?.let { epg.setText(it) }
+                    fields["ua"]?.let { userAgent.setText(it) }
+                    fields["referer"]?.let { referer.setText(it) }
+                    toast("Данные получены с телефона. Нажмите «Сохранить»")
+                }
+            }
         }
         editorDialog.show()
     }

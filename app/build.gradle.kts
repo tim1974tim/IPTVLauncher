@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.iptvlauncher"
         minSdk = 23
         targetSdk = 30
-        versionCode = 72
-        versionName = "1.2.40"
+        versionCode = 73
+        versionName = "1.2.41"
     }
 
     compileOptions {
@@ -36,6 +36,7 @@ dependencies {
     implementation(libs.media3.ui)
 
     implementation(libs.okhttp)
+    implementation(libs.zxing.core)
 }
 
 // CI reads version metadata from the Android Gradle model instead of parsing this file.
