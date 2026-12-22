@@ -181,6 +181,10 @@ class MainActivity : AppCompatActivity() {
     private val memoryLogRunnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
+            if (!loggingEnabled) {
+                statusHandler.postDelayed(this, 60_000L)
+                return
+            }
             val runtime = Runtime.getRuntime()
             val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)
             val maxMb = runtime.maxMemory() / (1024 * 1024)
@@ -309,6 +313,8 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("iptv", MODE_PRIVATE) }
     private val decoderNames = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val diagnosticLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+    // Запись журнала можно полностью отключить в настройках (по умолчанию включена).
+    @Volatile private var loggingEnabled = true
     private val logTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
         override fun initialValue() = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
     }
@@ -322,11 +328,13 @@ class MainActivity : AppCompatActivity() {
 
     /** Сохраняет журнал в настройки целиком. Вызывается не чаще раза в 15 с и при остановке приложения. */
     private fun persistLogNow() {
+        if (!loggingEnabled) return
         val text = synchronized(diagnosticLog) { diagnosticLog.joinToString("\n") }
         runCatching { prefs.edit().putString("diagnostic_log", text).apply() }
     }
 
     private fun logEvent(message: String) {
+        if (!loggingEnabled) return
         val line = "${logTimeFormat.get()!!.format(java.util.Date())}  $message"
         synchronized(diagnosticLog) {
             diagnosticLog.add(line)
@@ -533,6 +541,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        loggingEnabled = prefs.getBoolean("logging_enabled", true)
         // Явно связываем аппаратные клавиши громкости с системным музыкальным потоком.
         setVolumeControlStream(AudioManager.STREAM_MUSIC)
         // Не давать Android TV включать системную заставку во время работы плеера.
@@ -594,7 +603,7 @@ class MainActivity : AppCompatActivity() {
                     .setAudioCapabilities(audioCapabilities)
                     // Прозрачный PCM-процессор: копирует данные без преобразования,
                     // одновременно считает ненулевые сэмплы и пиковый уровень после декодера.
-                    .setAudioProcessors(arrayOf(gainProcessor, PcmDiagnosticsAudioProcessor(enabled = { prefs.getBoolean("pcm_diagnostics", false) }) { line -> logEvent(line) }))
+                    .setAudioProcessors(arrayOf(gainProcessor, PcmDiagnosticsAudioProcessor(enabled = { loggingEnabled && prefs.getBoolean("pcm_diagnostics", false) }) { line -> logEvent(line) }))
                     .build()
             }
         }.setEnableDecoderFallback(decoderMode == 5)
@@ -844,8 +853,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         // Восстанавливаем журнал предыдущего запуска, чтобы его можно было открыть после перезапуска.
-        prefs.getString("diagnostic_log", "")?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(500)?.let {
-            synchronized(diagnosticLog) { diagnosticLog.addAll(it) }
+        if (loggingEnabled) {
+            prefs.getString("diagnostic_log", "")?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(500)?.let {
+                synchronized(diagnosticLog) { diagnosticLog.addAll(it) }
+            }
         }
         player.addListener(object : androidx.media3.common.Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
@@ -2858,7 +2869,7 @@ class MainActivity : AppCompatActivity() {
         }
         val rawKey = event.keyCode
         // Диагностика: какие клавиши реально приходят. Устройство «нет (виртуальное/CEC)» обычно значит HDMI-CEC.
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && shouldLogKey(rawKey)) {
+        if (loggingEnabled && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && shouldLogKey(rawKey)) {
             val device = event.device
             logEvent("КЛАВИША: ${KeyEvent.keyCodeToString(rawKey)}; устройство=${device?.name ?: "нет (виртуальное/CEC)"}; " +
                 "id=${event.deviceId}; источник=0x${Integer.toHexString(event.source)}; обработка=${keyHandlingNote(rawKey)}")
@@ -3485,6 +3496,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDiagnosticLog() {
+        if (!loggingEnabled) {
+            toast("Запись журнала выключена. Включите её пунктом «Запись журнала» в настройках")
+            return
+        }
         val snapshot = synchronized(diagnosticLog) { diagnosticLog.toList() }
         val content = if (snapshot.isEmpty()) "Журнал пока пуст. Ошибки и события появятся во время воспроизведения." else snapshot.joinToString("\n")
         val textView = TextView(this).apply {
@@ -3515,6 +3530,21 @@ class MainActivity : AppCompatActivity() {
             .create()
         dialog.show()
         dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.82f).toInt(), (resources.displayMetrics.heightPixels * 0.78f).toInt())
+    }
+
+    private fun setLoggingEnabled(enabled: Boolean) {
+        if (enabled) {
+            loggingEnabled = true
+            prefs.edit().putBoolean("logging_enabled", true).apply()
+            logEvent("Запись журнала включена пользователем")
+            toast("Запись журнала включена")
+        } else {
+            logEvent("Запись журнала выключена пользователем")
+            loggingEnabled = false
+            synchronized(diagnosticLog) { diagnosticLog.clear() }
+            prefs.edit().putBoolean("logging_enabled", false).remove("diagnostic_log").apply()
+            toast("Запись журнала выключена, сохранённый журнал удалён")
+        }
     }
 
     private fun showDecoderSettings() {
@@ -4193,6 +4223,7 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
         settingButton("Режим видеодекодера") { showDecoderSettings() }
+        settingButton("Запись журнала: " + if (loggingEnabled) "включена" else "выключена") { setLoggingEnabled(!loggingEnabled) }
         settingButton("Журнал ошибок и событий") { showDiagnosticLog() }
         settingButton("Открыть настройки приставки") {
             runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
