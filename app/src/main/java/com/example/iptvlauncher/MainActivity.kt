@@ -53,6 +53,7 @@ import kotlin.math.abs
  */
 @OptIn(UnstableApi::class)
 private class PcmDiagnosticsAudioProcessor(
+    private val enabled: () -> Boolean = { true },
     private val emit: (String) -> Unit
 ) : BaseAudioProcessor() {
     private var configuredEncoding: Int = C.ENCODING_INVALID
@@ -67,6 +68,8 @@ private class PcmDiagnosticsAudioProcessor(
     private var lastReportMs = 0L
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        // Выключенная диагностика не участвует в звуковом тракте (меняется при следующем запуске канала).
+        if (!enabled()) return AudioProcessor.AudioFormat.NOT_SET
         configuredEncoding = inputAudioFormat.encoding
         configuredSampleRate = inputAudioFormat.sampleRate
         configuredChannels = inputAudioFormat.channelCount
@@ -135,7 +138,7 @@ private class PcmDiagnosticsAudioProcessor(
         totalBytes += byteCount
 
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastReportMs >= 2_000L) {
+        if (now - lastReportMs >= 10_000L) {
             val percent = if (sampledSamples > 0) nonZeroSamples * 100.0 / sampledSamples else -1.0
             emit(
                 "PCM ДИАГНОСТИКА DATA: encoding=$configuredEncoding; sampleRate=$configuredSampleRate; " +
@@ -172,6 +175,23 @@ class MainActivity : AppCompatActivity() {
     private var lastEpgCheckWall = 0L
     // Усиление звука (дБ): общее для всех каналов + добавка канала; см. AudioGain.kt.
     private val gainProcessor = GainAudioProcessor()
+    // Диагностика плавности: пропущенные кадры и сборка мусора (раз в минуту).
+    private var droppedFramesTotal = 0L
+    private val lastGcStats = LongArray(4)
+    private val memoryLogRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            val runtime = Runtime.getRuntime()
+            val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)
+            val maxMb = runtime.maxMemory() / (1024 * 1024)
+            fun stat(name: String): Long = runCatching { android.os.Debug.getRuntimeStat(name).toLong() }.getOrDefault(0L)
+            val now = longArrayOf(stat("art.gc.gc-count"), stat("art.gc.blocking-gc-count"), stat("art.gc.gc-time"), stat("art.gc.blocking-gc-time"))
+            logEvent("ПАМЯТЬ: heap=$usedMb/$maxMb МБ; сборок GC за минуту=${now[0] - lastGcStats[0]} (блокирующих ${now[1] - lastGcStats[1]}); " +
+                "время GC=${now[2] - lastGcStats[2]} мс (блокирующих ${now[3] - lastGcStats[3]} мс); кадров пропущено всего=$droppedFramesTotal")
+            for (i in now.indices) lastGcStats[i] = now[i]
+            statusHandler.postDelayed(this, 60_000L)
+        }
+    }
     private val longOkRunnable = Runnable { if (!browserVisible && channels.isNotEmpty()) { okLongPressTriggered = true; showAppearanceSettings() } }
     private val statusBarColors = listOf(
         0xFF000000.toInt(), // Чёрный — исходный цвет #000000
@@ -289,12 +309,35 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("iptv", MODE_PRIVATE) }
     private val decoderNames = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val diagnosticLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private val logTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
+        override fun initialValue() = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+    }
+    private val logSaveExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "log-save").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private val logSavePending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Сохраняет журнал в настройки целиком. Вызывается не чаще раза в 15 с и при остановке приложения. */
+    private fun persistLogNow() {
+        val text = synchronized(diagnosticLog) { diagnosticLog.joinToString("\n") }
+        runCatching { prefs.edit().putString("diagnostic_log", text).apply() }
+    }
+
     private fun logEvent(message: String) {
-        val line = "${java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(java.util.Date())}  $message"
+        val line = "${logTimeFormat.get()!!.format(java.util.Date())}  $message"
         synchronized(diagnosticLog) {
             diagnosticLog.add(line)
             while (diagnosticLog.size > 500) diagnosticLog.removeAt(0)
-            runCatching { prefs.edit().putString("diagnostic_log", diagnosticLog.joinToString("\n")).apply() }
+        }
+        // Раньше каждая строка журнала заново записывала все 500 строк на диск (из потока плеера).
+        if (logSavePending.compareAndSet(false, true)) {
+            logSaveExecutor.schedule(Runnable {
+                logSavePending.set(false)
+                persistLogNow()
+            }, 15L, java.util.concurrent.TimeUnit.SECONDS)
         }
         android.util.Log.i("IPTVLauncher", message)
     }
@@ -476,6 +519,8 @@ class MainActivity : AppCompatActivity() {
         // Плановая проверка срока EPG: приставка может работать сутками без перезапуска приложения.
         statusHandler.removeCallbacks(epgStaleCheckRunnable)
         statusHandler.postDelayed(epgStaleCheckRunnable, 60_000L)
+        statusHandler.removeCallbacks(memoryLogRunnable)
+        statusHandler.postDelayed(memoryLogRunnable, 60_000L)
         // После возврата из свернутого состояния восстанавливаем последний канал.
         if (::player.isInitialized && channels.isNotEmpty() && !browserVisible) {
             applyInterfaceOpacity()
@@ -549,7 +594,7 @@ class MainActivity : AppCompatActivity() {
                     .setAudioCapabilities(audioCapabilities)
                     // Прозрачный PCM-процессор: копирует данные без преобразования,
                     // одновременно считает ненулевые сэмплы и пиковый уровень после декодера.
-                    .setAudioProcessors(arrayOf(gainProcessor, PcmDiagnosticsAudioProcessor { line -> logEvent(line) }))
+                    .setAudioProcessors(arrayOf(gainProcessor, PcmDiagnosticsAudioProcessor(enabled = { prefs.getBoolean("pcm_diagnostics", false) }) { line -> logEvent(line) }))
                     .build()
             }
         }.setEnableDecoderFallback(decoderMode == 5)
@@ -740,6 +785,24 @@ class MainActivity : AppCompatActivity() {
                     "АУДИО UNDERRUN: bufferBytes=$bufferSize; bufferMs=$bufferSizeMs; " +
                         "elapsedSinceFeedMs=$elapsedSinceLastFeedMs"
                 )
+            }
+
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                logEvent("ВИДЕОДЕКОДЕР: $decoderName; инициализация=${initializationDurationMs} мс")
+            }
+
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long
+            ) {
+                droppedFramesTotal += droppedFrames
+                if (droppedFrames >= 3) logEvent("ПРОПУЩЕНО КАДРОВ: $droppedFrames за $elapsedMs мс; всего=$droppedFramesTotal")
             }
 
             override fun onAudioSinkError(
@@ -2993,9 +3056,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Усиление звука текущего канала: общее значение плюс добавка канала. */
-    private fun applyAudioGain() {
+    /** Возвращает true, если процессор усиления включился или выключился (тогда нужен перезапуск потока). */
+    private fun applyAudioGain(): Boolean =
         gainProcessor.setGainDb(AudioGainSettings.effective(prefs, channels.getOrNull(selectedChannel)?.url))
-    }
 
     /** CH+ переключает на следующий канал; в настройках направление можно инвертировать. */
     private fun channelKeyStep(step: Int): Int = if (prefs.getBoolean("invert_channel_keys", false)) -step else step
@@ -4075,11 +4138,16 @@ class MainActivity : AppCompatActivity() {
             showEpgDiagnostics()
         }
         settingButton("Состояние EPG по плейлистам") { showEpgSlotStatus() }
+        settingButton("Диагностика звука PCM в журнале: " + if (prefs.getBoolean("pcm_diagnostics", false)) "включена" else "выключена") {
+            val pcmEnabled = !prefs.getBoolean("pcm_diagnostics", false)
+            prefs.edit().putBoolean("pcm_diagnostics", pcmEnabled).apply()
+            toast(if (pcmEnabled) "Диагностика PCM включена (применится при смене канала)" else "Диагностика PCM выключена (применится при смене канала)")
+        }
         settingButton("Усиление звука (все каналы): " + AudioGainSettings.format(AudioGainSettings.global(prefs))) {
             AudioGainSettings.showPicker(this, "Усиление звука для всех каналов",
                 AudioGainSettings.GLOBAL_OPTIONS, AudioGainSettings.global(prefs)) { db ->
                 prefs.edit().putInt("audio_gain_db", db).apply()
-                applyAudioGain()
+                if (applyAudioGain() && player.playbackState != androidx.media3.common.Player.STATE_IDLE) restartCurrentStream("усиление звука")
                 logEvent("ЗВУК: общее усиление ${AudioGainSettings.format(db)}")
                 toast("Усиление для всех каналов: ${AudioGainSettings.format(db)}")
             }
@@ -4093,7 +4161,7 @@ class MainActivity : AppCompatActivity() {
                 AudioGainSettings.showPicker(this, "Усиление звука для этого канала",
                     AudioGainSettings.CHANNEL_OPTIONS, AudioGainSettings.channel(prefs, gainUrl)) { db ->
                     AudioGainSettings.setChannel(prefs, gainUrl, db)
-                    applyAudioGain()
+                    if (applyAudioGain() && player.playbackState != androidx.media3.common.Player.STATE_IDLE) restartCurrentStream("усиление звука")
                     logEvent("ЗВУК: усиление канала ${channels.getOrNull(selectedChannel)?.name}: ${AudioGainSettings.format(db)}")
                     toast("Усиление этого канала: ${AudioGainSettings.format(db)}")
                 }
@@ -4884,12 +4952,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun toast(value: String) = Toast.makeText(this, value, Toast.LENGTH_LONG).show()
 
+    override fun onStop() {
+        super.onStop()
+        persistLogNow()
+    }
+
     override fun onDestroy() {
         statusHandler.removeCallbacks(hideStatusRunnable)
         statusHandler.removeCallbacks(longOkRunnable)
         statusHandler.removeCallbacks(bufferingWatchdogRunnable)
         statusHandler.removeCallbacks(epgStaleCheckRunnable)
+        statusHandler.removeCallbacks(memoryLogRunnable)
         logEvent("Завершение приложения")
+        persistLogNow()
         if (::player.isInitialized) player.release()
         super.onDestroy()
     }

@@ -20,14 +20,25 @@ import kotlin.math.pow
 @UnstableApi
 class GainAudioProcessor : BaseAudioProcessor() {
     @Volatile private var gainLinear = 1f
+    @Volatile private var enabled = false
     private var encoding = C.ENCODING_INVALID
 
-    fun setGainDb(db: Float) {
+    /**
+     * Задаёт усиление. При 0 дБ процессор выключен (не участвует в тракте и не нагружает процессор).
+     * Возвращает true, если он включился или выключился: это вступает в силу при следующей настройке
+     * звукового тракта (смена канала или перезапуск потока).
+     */
+    fun setGainDb(db: Float): Boolean {
         gainLinear = 10f.pow(db / 20f)
+        val shouldBeEnabled = db != 0f
+        val changed = shouldBeEnabled != enabled
+        enabled = shouldBeEnabled
+        return changed
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         encoding = inputAudioFormat.encoding
+        if (!enabled) return AudioProcessor.AudioFormat.NOT_SET
         return if (encoding == C.ENCODING_PCM_16BIT || encoding == C.ENCODING_PCM_FLOAT) {
             inputAudioFormat
         } else {
