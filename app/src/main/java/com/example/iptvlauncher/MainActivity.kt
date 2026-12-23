@@ -577,11 +577,16 @@ class MainActivity : AppCompatActivity() {
         // expose only the default PCM capabilities: Media3 must decode compressed audio to PCM
         // instead of sending encoded 5.1 bitstreams through passthrough. The default capability
         // layout is stereo, so multichannel decoder output is requested as 2-channel audio.
+        // Звуковой декодер: 0 — FFmpeg (программный) первым, 1 — системные декодеры первыми, FFmpeg запасной.
+        val ffmpegFirst = prefs.getInt("audio_engine", 0) == 0
         val renderersFactory = object : DefaultRenderersFactory(this) {
             init {
-                // Сначала пробуем FFmpeg-декодер AC3/EAC3, а не HDMI passthrough.
-                // Это переводит звук в PCM, которым управляет системная громкость Android.
-                setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+                // FFmpeg-декодер AC3/EAC3 переводит звук в PCM, которым управляет системная громкость Android.
+                // PREFER: FFmpeg первым; ON: сначала системные декодеры, FFmpeg только если системного нет.
+                setExtensionRendererMode(
+                    if (ffmpegFirst) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                    else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                )
             }
 
             @Suppress("DEPRECATION")
@@ -597,7 +602,7 @@ class MainActivity : AppCompatActivity() {
                 val audioCapabilities = AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES
                 logEvent(
                     "Аудиовывод: PCM-only; HDMI passthrough отключён; " +
-                        "FFmpeg extension renderer preferred"
+                        "FFmpeg extension renderer ${if (ffmpegFirst) "preferred" else "fallback (системные декодеры первыми)"}"
                 )
                 return DefaultAudioSink.Builder()
                     .setAudioCapabilities(audioCapabilities)
@@ -4223,6 +4228,26 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
         settingButton("Режим видеодекодера") { showDecoderSettings() }
+        settingButton("Звуковой декодер: " + if (prefs.getInt("audio_engine", 0) == 0) "FFmpeg (программный)" else "системный (FFmpeg — запасной)") {
+            val options = arrayOf(
+                "FFmpeg (программный) — как в версиях 1.2.25+",
+                "Системный — стандартные декодеры Android, FFmpeg только если системного нет"
+            )
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Звуковой декодер")
+                .setSingleChoiceItems(options, prefs.getInt("audio_engine", 0).coerceIn(0, 1)) { dialog, which ->
+                    prefs.edit().putInt("audio_engine", which).apply()
+                    logEvent("Звуковой декодер: ${if (which == 0) "FFmpeg" else "системный"} (применится после перезапуска)")
+                    dialog.dismiss()
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("Режим сохранён")
+                        .setMessage("Чтобы применить, полностью закройте IPTVLauncher и запустите его снова. Если со звуком возникнут проблемы, вернитесь к варианту FFmpeg.")
+                        .setPositiveButton("Понятно", null)
+                        .show()
+                }
+                .setNegativeButton("Закрыть", null)
+                .show()
+        }
         settingButton("Запись журнала: " + if (loggingEnabled) "включена" else "выключена") { setLoggingEnabled(!loggingEnabled) }
         settingButton("Журнал ошибок и событий") { showDiagnosticLog() }
         settingButton("Открыть настройки приставки") {
